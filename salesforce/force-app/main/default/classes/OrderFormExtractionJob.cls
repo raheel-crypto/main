@@ -568,13 +568,20 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
 
     @TestVisible
     private static void overrideTypeFromOpp(Order_Form_Extraction__c row, Opportunity parentOpp) {
-        // The Opp's Type is the authoritative classification (Rogo Opp flows
-        // populate it deliberately). Claude's PDF-derived guess can misfire on
-        // renewals-with-seat-adds vs. true upsells, so prefer Opp.Type.
-        // Claude's original value remains in Extracted_JSON__c for audit.
-        if (parentOpp != null && String.isNotBlank(parentOpp.Type)) {
-            row.Type__c = parentOpp.Type;
-        }
+        // On entry Type__c holds the model's reading of the paper (mapType).
+        // Keep it in Model_Type__c, so the paper's reading can be compared with
+        // the Opp's Type; the raw value also stays in Extracted_JSON__c.
+        String paper = row.Type__c;
+        row.Model_Type__c = paper;
+        if (parentOpp == null || String.isBlank(parentOpp.Type)) return;
+        // The override is for the renewal-versus-upsell ambiguity (a renewal that
+        // adds seats reads like an upsell), where the Opp's Type - set
+        // deliberately by the Opp flows - decides. A pilot is not ambiguous
+        // ("Pilot Period", "Pilot Fee", a paid trial, a pilot period that does
+        // not auto-renew), so a Pilot reading stands, and on a Pilot Opp the
+        // paper's reading stands. With no reading, the Opp's Type is used.
+        if (String.isNotBlank(paper) && (paper == 'Pilot' || parentOpp.Type == 'Pilot')) return;
+        row.Type__c = parentOpp.Type;
     }
 
     @TestVisible

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Model_Type__c</fullName>
+    <description>The deal type as Claude read it from the paper (New Business, Renewal, Upsell, Downsell, Pilot, Contract Restructure, Debooking), before the Opportunity's Type is applied. Type__c holds the value the system uses: the Opportunity's Type, except that a Pilot reading, or any reading on a Pilot Opportunity, is kept. Compare the two to see where the paper and the Opportunity disagree. Blank on rows extracted before December 2026.</description>
+    <inlineHelpText>The type Claude read from the order form. Type shows the value used (usually the Opportunity's Type).</inlineHelpText>
+    <label>Model Type</label>
+    <length>40</length>
+    <required>false</required>
+    <type>Text</type>
+    <unique>false</unique>
+</CustomField>

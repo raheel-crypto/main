@@ -2,8 +2,12 @@
 // Realign Order_Form_Extraction__c.Type__c with Opportunity.Type
 // =============================================================================
 // One-shot fix for rows whose extracted Type__c doesn't match the parent Opp's
-// Type. Going forward, OrderFormExtractionJob always writes Opp.Type to Type__c,
-// but historical rows captured Claude's classification.
+// Type. Going forward, OrderFormExtractionJob writes Opp.Type to Type__c, but
+// historical rows captured Claude's classification.
+//
+// Pilots are left alone (December 2026): a Pilot reading of the paper, and any
+// reading on a Pilot Opp, is kept by the extraction job, so this script must
+// not undo it.
 //
 // Also recomputes Incremental_ARR__c when the corrected Type__c moves a row
 // from non-expansion to expansion (or vice versa).
@@ -23,6 +27,7 @@ List<Order_Form_Extraction__c> rows = [
     WHERE Extraction_Status__c = 'Success'
       AND Opportunity__r.Type != null
       AND Type__c != Opportunity__r.Type
+      AND Type__c != 'Pilot' AND Opportunity__r.Type != 'Pilot'
     LIMIT :CHUNK
 ];
 

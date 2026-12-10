@@ -688,12 +688,75 @@ private class OrderFormExtractorTest {
         Test.stopTest();
 
         Order_Form_Extraction__c row = [
-            SELECT Type__c, Extracted_JSON__c FROM Order_Form_Extraction__c
+            SELECT Type__c, Model_Type__c, Extracted_JSON__c FROM Order_Form_Extraction__c
             WHERE Opportunity__c = :opp.Id LIMIT 1
         ];
         System.assertEquals('Renewal', row.Type__c, 'Opp.Type should override Claude classification');
+        System.assertEquals('Upsell', row.Model_Type__c, 'the paper\'s reading is kept beside the Opp\'s Type');
         System.assert(row.Extracted_JSON__c.contains('Upsell'),
             'Claude original classification should still be preserved in Extracted_JSON__c');
+    }
+
+    @isTest
+    static void extractionJob_keepsAPilotReadingOverTheOppType() {
+        // A pilot order form on an Opp typed New Business (Serent Capital, OFE-05271).
+        Opportunity opp = new Opportunity(
+            Name = 'Pilot paper, New Business opp',
+            StageName = 'Closed Won',
+            CloseDate = Date.today(),
+            Type = 'New Business'
+        );
+        insertOppSafely(opp);
+        attachSignedFile(opp.Id, 'signed__Pilot_Order_Form');
+
+        MockAnthropic mock = new MockAnthropic();
+        mock.responseBody = makeAnthropicResponse(new Map<String, Object>{
+            'Type' => 'Pilot',
+            'Paid_Trial' => true,
+            'Trial_Price' => 500
+        });
+
+        OrderFormExtractor.Request req = new OrderFormExtractor.Request();
+        req.opportunityId = opp.Id;
+
+        Test.setMock(HttpCalloutMock.class, mock);
+        Test.startTest();
+        OrderFormExtractor.run(new List<OrderFormExtractor.Request>{ req });
+        Test.stopTest();
+
+        Order_Form_Extraction__c row = [
+            SELECT Type__c, Model_Type__c FROM Order_Form_Extraction__c
+            WHERE Opportunity__c = :opp.Id LIMIT 1
+        ];
+        System.assertEquals('Pilot', row.Type__c, 'a Pilot reading is not overridden by the Opp\'s Type');
+        System.assertEquals('Pilot', row.Model_Type__c);
+    }
+
+    @isTest
+    static void overrideTypeFromOpp_onlyForNonPilotReadings() {
+        // { paper's reading, Opp Type, expected Type__c }
+        List<List<String>> cases = new List<List<String>>{
+            new List<String>{ 'Pilot', 'New Business', 'Pilot' },          // pilot paper stands
+            new List<String>{ 'Pilot', 'Renewal', 'Pilot' },
+            new List<String>{ 'Pilot', 'Pilot', 'Pilot' },
+            new List<String>{ 'New Business', 'Pilot', 'New Business' },   // on a Pilot Opp the paper stands
+            new List<String>{ null, 'Pilot', 'Pilot' },                    // no reading: the Opp's Type
+            new List<String>{ 'Upsell', 'Renewal', 'Renewal' },            // renewal vs upsell: the Opp decides
+            new List<String>{ 'Renewal', 'Upsell', 'Upsell' },
+            new List<String>{ 'New Business', 'Upsell', 'Upsell' },
+            new List<String>{ null, 'Renewal', 'Renewal' },
+            new List<String>{ 'Upsell', null, 'Upsell' }                   // no Opp Type: the reading
+        };
+        for (List<String> c : cases) {
+            Order_Form_Extraction__c row = new Order_Form_Extraction__c(Type__c = c[0]);
+            OrderFormExtractionJob.overrideTypeFromOpp(row, new Opportunity(Type = c[1]));
+            System.assertEquals(c[2], row.Type__c, 'paper ' + c[0] + ', Opp ' + c[1]);
+            System.assertEquals(c[0], row.Model_Type__c, 'paper ' + c[0] + ', Opp ' + c[1]);
+        }
+        Order_Form_Extraction__c noOpp = new Order_Form_Extraction__c(Type__c = 'Upsell');
+        OrderFormExtractionJob.overrideTypeFromOpp(noOpp, null);
+        System.assertEquals('Upsell', noOpp.Type__c);
+        System.assertEquals('Upsell', noOpp.Model_Type__c);
     }
 
     @isTest
