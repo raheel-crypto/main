@@ -10,7 +10,11 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
     @TestVisible private static final String MODEL = 'claude-sonnet-5';
     // v2 gate spec adds ~21 fields plus an Extract_Evidence JSON object, so the
     // response JSON roughly doubled. 4096 was truncating output on rich contracts.
-    @TestVisible private static final Integer MAX_TOKENS = 8192;
+    // Dec 2026: with the cancellation and usage terms (Nov 2026) the largest deals
+    // (TD's CIB expansion, Wells Fargo's renewals) ran past 8192 and stopped
+    // mid-JSON. A call writing 8192 tokens took under a minute, so 16000 still
+    // fits one call in Salesforce's 120-second callout limit.
+    @TestVisible private static final Integer MAX_TOKENS = 16000;
     @TestVisible private static final String PROMPT_RESOURCE = 'OrderFormPrompt';
     // Oct 14 2026: the ramp schedule / free credits / credit commit fee keys live
     // in a second resource appended at load time, so the production prompt stays
@@ -143,6 +147,16 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             try {
                 extracted = parseAssistantJson(resp.getBody());
             } catch (Exception e) {
+                // Cut off at the output limit: the JSON is incomplete, and the same
+                // request stops in the same place, so a retry only doubles the cost
+                // and the callout time.
+                if (stopReason(resp.getBody()) == 'max_tokens') {
+                    row.Extraction_Status__c = 'Parse Failed';
+                    row.Error_Message__c = truncate('The reply was cut off at the ' + MAX_TOKENS
+                        + '-token output limit (stop_reason max_tokens), so its JSON is incomplete. Not retried: '
+                        + 'the same request stops in the same place. ' + e.getMessage(), ERROR_MESSAGE_LIMIT);
+                    return row;
+                }
                 // The model occasionally emits a single malformed-JSON character
                 // on a complex doc (e.g. a semicolon joining two strings inside an
                 // evidence quote), which fails the whole row even though the
@@ -984,6 +998,21 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         req.setTimeout(timeoutMs == null ? 120000 : Math.max(1000, Math.min(timeoutMs, 120000)));
         req.setBody(body);
         return new Http().send(req);
+    }
+
+    // The reply's stop_reason (e.g. 'end_turn', 'max_tokens'); null when the body is not a message.
+    @TestVisible
+    private static String stopReason(String responseBody) {
+        try {
+            Object envelope = JSON.deserializeUntyped(responseBody);
+            if (envelope instanceof Map<String, Object>) {
+                Object reason = ((Map<String, Object>) envelope).get('stop_reason');
+                return reason == null ? null : String.valueOf(reason);
+            }
+        } catch (Exception e) {
+            // Not JSON: no stop reason to report.
+        }
+        return null;
     }
 
     @TestVisible

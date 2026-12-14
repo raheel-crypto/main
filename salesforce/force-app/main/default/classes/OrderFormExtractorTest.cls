@@ -2615,6 +2615,44 @@ private class OrderFormExtractorTest {
             'Error should note both attempts failed: ' + row.Error_Message__c);
     }
 
+    @isTest
+    static void extractionJob_doesNotRetryAReplyCutOffAtTheLimit() {
+        // TD's CIB expansion (OFE-05305): the reply stopped at the output limit mid-JSON,
+        // and the retry - the same request - stopped in the same place.
+        Opportunity opp = insertOpp('Cut Off Opp', 'Closed Won');
+        attachSignedFile(opp.Id, 'signed__OrderForm');
+
+        String cutOffBody = JSON.serialize(new Map<String, Object>{
+            'model' => 'claude-sonnet-5', 'type' => 'message', 'role' => 'assistant',
+            'content' => new List<Object>{ new Map<String, Object>{ 'type' => 'text',
+                'text' => '```json\n{\n  "Type": "Upsell",\n  "Extract_Evidence": {\n    "Credit_' } },
+            'stop_reason' => 'max_tokens',
+            'usage' => new Map<String, Object>{ 'input_tokens' => 316210, 'output_tokens' => 16000 }
+        });
+        TwoShotMock mock = new TwoShotMock();
+        mock.firstBody = cutOffBody;
+        mock.secondBody = makeAnthropicResponse(new Map<String, Object>{ 'Type' => 'Upsell' });
+
+        OrderFormExtractor.Request req = new OrderFormExtractor.Request();
+        req.opportunityId = opp.Id;
+        Test.setMock(HttpCalloutMock.class, mock);
+        Test.startTest();
+        OrderFormExtractor.run(new List<OrderFormExtractor.Request>{ req });
+        Test.stopTest();
+
+        Order_Form_Extraction__c row = [
+            SELECT Extraction_Status__c, Error_Message__c
+            FROM Order_Form_Extraction__c WHERE Opportunity__c = :opp.Id
+            ORDER BY Extracted_At__c DESC LIMIT 1
+        ];
+        System.assertEquals(1, mock.callCount, 'a reply cut off at the output limit is not retried');
+        System.assertEquals('Parse Failed', row.Extraction_Status__c);
+        System.assert(row.Error_Message__c.contains('output limit'), row.Error_Message__c);
+        System.assertEquals(16000, OrderFormExtractionJob.MAX_TOKENS);
+        System.assertEquals('max_tokens', OrderFormExtractionJob.stopReason(cutOffBody));
+        System.assertEquals(null, OrderFormExtractionJob.stopReason('not json'));
+    }
+
     // ===== Tolerate a free-text field returned as a JSON object/array =====
 
     @isTest

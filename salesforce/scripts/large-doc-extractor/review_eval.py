@@ -52,7 +52,7 @@ COVERAGE_CLS = DEFAULT / "classes/OrderFormReviewCoverage.cls"
 REVIEWER_CLS = DEFAULT / "classes/OrderFormReviewer.cls"
 
 EXTRACT_MODEL = "claude-sonnet-5"      # OrderFormExtractionJob.MODEL
-EXTRACT_MAX_TOKENS = 8192
+EXTRACT_MAX_TOKENS = 16000  # keep in step with OrderFormExtractionJob.MAX_TOKENS
 REVIEW_MODEL = "claude-opus-5-5"       # Order_Form_Review_Setting__mdt.Default
 REVIEW_MAX_TOKENS = 16000
 FALLBACK_BETA = "server-side-fallback-2026-07-01"

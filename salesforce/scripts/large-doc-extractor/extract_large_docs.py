@@ -56,7 +56,7 @@ API_VERSION = "v62.0"
 # Match the in-platform pipeline's model so these extractions are consistent
 # with the ~1,300 done in Apex. Override with --model if you ever change it.
 DEFAULT_MODEL = "claude-sonnet-5"  # keep in step with OrderFormExtractionJob.MODEL
-MAX_TOKENS = 8192
+MAX_TOKENS = 16000  # keep in step with OrderFormExtractionJob.MAX_TOKENS
 # Files go inline (base64) in one request, and Anthropic's request ceiling is
 # 32 MB. Base64 adds a third, so keep the encoded total under ~30 MB (about
 # 22 MB of original files). The Files API isn't used: some organisations can't
@@ -440,6 +440,10 @@ def main():
         text = "".join(b.text for b in msg.content if b.type == "text")
         print("  --- extracted JSON ---")
         print(text)
+        if msg.stop_reason == "max_tokens":
+            print(f"  Reply cut off at the {MAX_TOKENS}-token output limit: its JSON is incomplete. "
+                  "Not written.")
+            continue
 
         if args.write:
             res = write_back(args.target_org, opp_id, doc_ids, body)
