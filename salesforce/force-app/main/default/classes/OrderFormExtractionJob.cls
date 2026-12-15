@@ -2104,6 +2104,46 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         Boolean scaled = basis == 'Term' || basis == 'Monthly' || basis == 'Quarterly';
         String termNote = basisNote(basis, months);
 
+        // Oppenheimer: "Platform Fee: USD $345,000 per year" beside "Credit Commitment:
+        // USD $628,450 for the Initial Subscription Period". The paper's fees are given in
+        // one basis, so the stated recurring total was the licence alone and ARR left out
+        // the commitment. A credit commitment is recurring revenue: on a paper that is not
+        // an amendment, when its recurring figure - the total, or on an upsell the
+        // increment it prices - is exactly the licence, hosting and other recurring fees
+        // and the paper's own lines add up to that plus the commitment, the commitment
+        // (annualised) is added to that figure.
+        String commitNote = null;
+        Boolean commitInIncrement = false;
+        if (row.Is_Amendment__c != true && row.License_Fees__c != null) {
+            Decimal commitAnnual = (row.Credit_Commit_Fee__c != null && row.Credit_Commit_Fee__c > 0)
+                ? row.Credit_Commit_Fee__c
+                : OrderFormLines.annualFor(lines, new Set<String>{ 'Paid Credits' });
+            Decimal hosting = row.Platform_Connection_Fee__c != null
+                ? annualiseFee(row.Platform_Connection_Fee__c, basis, months)
+                : OrderFormLines.annualFor(lines, new Set<String>{ 'Hosting' });
+            Decimal withoutCommit = nz(annualiseFee(row.License_Fees__c, basis, months)) + nz(hosting)
+                + nz(OrderFormLines.annualFor(lines, OrderFormLines.OTHER_RECURRING));
+            Decimal lineTotal = OrderFormLines.recurringAnnual(lines);
+            Decimal feesAlone = totalAnnual;
+            Decimal feesWithCommit = withLeftOutCommit(totalAnnual, commitAnnual, withoutCommit, lineTotal);
+            if (feesWithCommit != null) {
+                totalAnnual = feesWithCommit;
+            } else if (isAmend) {
+                feesAlone = incAnnual;
+                feesWithCommit = withLeftOutCommit(incAnnual, commitAnnual, withoutCommit, lineTotal);
+                if (feesWithCommit != null) {
+                    incAnnual = feesWithCommit;
+                    commitInIncrement = true;
+                }
+            }
+            if (feesWithCommit != null) {
+                commitNote = 'Recurring fees ' + feesAlone + ' a year (licence, hosting and other recurring fees) + '
+                    + 'credit commitment ' + commitAnnual + ' a year, which the stated fees left out = '
+                    + feesWithCommit + ' per year; the order form\'s lines add up to ' + lineTotal + '.';
+                d.commitAddedToArr = true;
+            }
+        }
+
         Contract gov = isAmend ? loadGoverningContract(parentOpp) : null;
 
         if (!isAmend && row.Type__c == 'Pilot' && totalAnnual != null && (months == null || months < 12)) {
@@ -2125,6 +2165,9 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                 d.mark('Annual_Recurring_Revenue', (totalHow != null ? totalHow : String.valueOf(totalStated))
                     + termNote + ' = ' + totalAnnual + ' per year.');
             }
+            if (totalAnnual != null && commitNote != null && !commitInIncrement) {
+                d.mark('Annual_Recurring_Revenue', commitNote);
+            }
             computeIncrementalARR(row, parentOpp, d);
         } else {
             Baseline base = resolveAmendmentBaseline(row, parentOpp, gov, totalAnnual,
@@ -2137,13 +2180,15 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                 d.mark('Incremental_ARR', (incHow != null ? incHow : String.valueOf(incStated))
                     + termNote + ' = ' + inc + ' per year.');
             }
+            if (inc != null && commitInIncrement) d.mark('Incremental_ARR', commitNote);
             if (isUpsell && inc == null && totalAnnual != null && baseArr != null && totalAnnual < baseArr) {
                 // JPM PE: a new 50-seat schedule's "Total Annual Fee $46,250" under
                 // a $4.2M contract. An upsell cannot shrink ARR, so the paper's
                 // "total" is its own increment.
                 inc = totalAnnual;
                 d.mark('Incremental_ARR', 'Paper total ' + totalAnnual + ' is below ' + baseSrc + ' ' + baseArr
-                    + '; an upsell cannot reduce ARR, so it is read as the increment.');
+                    + '; an upsell cannot reduce ARR, so it is read as the increment.'
+                    + (commitNote == null || commitInIncrement ? '' : ' ' + commitNote));
                 totalAnnual = null;
             }
             if (totalAnnual != null) {
@@ -2153,6 +2198,7 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                     d.mark('Resulting_ARR', (totalHow != null ? totalHow : String.valueOf(totalStated))
                         + termNote + ' = ' + totalAnnual + ' per year.');
                 }
+                if (commitNote != null && !commitInIncrement) d.mark('Resulting_ARR', commitNote);
                 if (inc == null && baseArr != null) {
                     inc = totalAnnual - baseArr;
                     row.Base_ARR__c = baseArr;
@@ -2398,6 +2444,22 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         return null;
     }
 
+    // A recurring figure (a year's fees) plus a credit commitment it left out: when the
+    // figure is exactly the fees without the commitment and the order form's lines add up
+    // to it with the commitment. Null when that is not the case.
+    @TestVisible
+    private static Decimal withLeftOutCommit(Decimal figure, Decimal commitAnnual, Decimal withoutCommit,
+                                             Decimal lineTotal) {
+        if (figure == null || commitAnnual == null || commitAnnual <= 0 || withoutCommit == null
+                || withoutCommit <= 0 || lineTotal == null) {
+            return null;
+        }
+        Decimal withCommit = figure + commitAnnual;
+        Boolean figureIsFeesAlone = (figure - withoutCommit).abs() <= Math.max((Decimal) 1, withoutCommit * 0.005);
+        Boolean linesHaveCommit = (lineTotal - withCommit).abs() <= Math.max((Decimal) 1, withCommit * 0.01);
+        return figureIsFeesAlone && linesHaveCommit ? withCommit : null;
+    }
+
     // Exact annualisation (value x 12 / months, rounded once) rather than
     // multiplying by a pre-rounded 12/months factor, which can land a cent off.
     @TestVisible
@@ -2586,6 +2648,15 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         Decimal totalARR = row.Annual_Recurring_Revenue__c;
         if (totalARR == null) return;
         if (row.Type__c != 'Renewal') {
+            if (parentOpp != null && AMEND_TYPES.contains(parentOpp.Type)) {
+                // Oppenheimer: a full order form on an Upsell opportunity, read as New
+                // Business. Its ARR is the account's whole position after the deal; the
+                // increase is that minus the account's prior position, which the paper
+                // does not give - so it is left blank, never set to the total.
+                d.mark('Incremental_ARR', 'Not set: the opportunity is ' + parentOpp.Type + ' and this paper\'s ARR '
+                    + totalARR + ' is the whole position after it, not the increase.');
+                return;
+            }
             row.Incremental_ARR__c = totalARR;
             return;
         }
@@ -2755,6 +2826,8 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         Map<String, Object> evidence = new Map<String, Object>();
         List<String> fields = new List<String>();
         Boolean touched = false;
+        // Set when computeEconomics added a credit commitment the stated total left out.
+        public Boolean commitAddedToArr = false;
 
         public Derivations(Object rawEvidence) {
             if (rawEvidence instanceof Map<String, Object>) {
@@ -2937,6 +3010,9 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         Decimal others = (row.Value_Basis__c == null || row.Value_Basis__c == 'Annual')
             ? nz(OrderFormLines.annualFor(lines, OrderFormLines.OTHER_RECURRING)) : 0;
         Decimal parts = row.License_Fees__c + row.Credit_Commit_Fee__c + nz(row.Platform_Connection_Fee__c) + others;
+        // Oppenheimer: the stated total was the fees without the commitment, which was
+        // added to the ARR (computeEconomics) - not a misread.
+        if (d.commitAddedToArr && (parts - row.Credit_Commit_Fee__c - stated).abs() <= 1) return;
         if ((parts - stated).abs() > 1) {
             d.mark('Credit_Commit_Fee', 'License fees ' + row.License_Fees__c + ' + credit commit ' + row.Credit_Commit_Fee__c
                 + ' + hosting ' + nz(row.Platform_Connection_Fee__c) + (others == 0 ? '' : ' + other lines ' + others)

@@ -760,6 +760,200 @@ private class OrderFormExtractorTest {
     }
 
     @isTest
+    static void extractionJob_arrIncludesACreditCommitmentTheTotalLeftOut() {
+        // Oppenheimer (OFE-05297): a $345,000-a-year platform fee and a $628,450 credit
+        // commitment for the 9.5-month term. The stated recurring fees were the platform
+        // fee alone; ARR must include the commitment, annualised.
+        Opportunity opp = new Opportunity(Name = 'Platform fee plus term credit commitment',
+            StageName = 'Closed Won', CloseDate = Date.today(), Type = 'New Business');
+        insertOppSafely(opp);
+        attachSignedFile(opp.Id, 'signed__Order_Form');
+
+        MockAnthropic mock = new MockAnthropic();
+        mock.responseBody = makeAnthropicResponse(new Map<String, Object>{
+            'Type' => 'New Business',
+            'Contract_Start_Date' => '2026-12-15',
+            'Contract_End_Date' => '2027-09-28',
+            'Contract_Length_Months' => 9.5,
+            'Value_Basis' => 'Annual',
+            'Seat_Licenses' => 230,
+            'License_Fees' => 345000,
+            'Recurring_Fees_Stated' => 345000,
+            'Total_Contract_Value' => 901575,
+            'Credit_Commit' => true,
+            'Credits_Purchased' => 34564765,
+            'Credits_Period' => 'contract',
+            'Line_Items' => new List<Object>{
+                new Map<String, Object>{ 'product' => 'Rogo Seats', 'label' => 'Platform Fee', 'quantity' => 230,
+                    'amount' => 273125, 'basis' => 'Term',
+                    'quote' => 'Platform Fee: USD $345,000 per year for the 230 Committed Users, prorated for the '
+                        + 'Initial Subscription Period for a total of USD $273,125' },
+                new Map<String, Object>{ 'product' => 'Paid Credits', 'label' => 'Credit Commitment',
+                    'quantity' => 34564765, 'amount' => 628450, 'basis' => 'Term', 'period' => 'contract',
+                    'quote' => 'Credit Commitment: USD $628,450 for the Initial Subscription Period' } }
+        });
+
+        OrderFormExtractor.Request req = new OrderFormExtractor.Request();
+        req.opportunityId = opp.Id;
+        Test.setMock(HttpCalloutMock.class, mock);
+        Test.startTest();
+        OrderFormExtractor.run(new List<OrderFormExtractor.Request>{ req });
+        Test.stopTest();
+
+        Order_Form_Extraction__c row = [
+            SELECT Annual_Recurring_Revenue__c, Incremental_ARR__c, Credit_Commit_Fee__c, Lines_Recurring_Annual__c,
+                   Lines_Mismatch__c, Contract_Length_Months__c, Extract_Evidence__c
+            FROM Order_Form_Extraction__c WHERE Opportunity__c = :opp.Id LIMIT 1
+        ];
+        System.assertNotEquals(null, row.Credit_Commit_Fee__c, 'the commitment is annualised from its line');
+        System.assertEquals(345000 + row.Credit_Commit_Fee__c, row.Annual_Recurring_Revenue__c,
+            'ARR = the platform fee + the annualised credit commitment');
+        System.assert((row.Lines_Recurring_Annual__c - row.Annual_Recurring_Revenue__c).abs() <= 1,
+            'the lines agree: ' + row.Lines_Recurring_Annual__c + ' vs ' + row.Annual_Recurring_Revenue__c);
+        System.assertEquals(false, row.Lines_Mismatch__c);
+        System.assertEquals(row.Annual_Recurring_Revenue__c, row.Incremental_ARR__c,
+            'new business: the increase is the whole ARR');
+        System.assert(row.Extract_Evidence__c.contains('which the stated total left out'), row.Extract_Evidence__c);
+        System.assert(!row.Extract_Evidence__c.contains('one component is misread'), row.Extract_Evidence__c);
+        if (row.Contract_Length_Months__c == 9.5) {
+            System.assertEquals(1138831.58, row.Annual_Recurring_Revenue__c);
+        }
+    }
+
+    @isTest
+    static void extractionJob_arrUnchangedWhenTheTotalAlreadyHasTheCommitment() {
+        // Cantor-style: the stated total already includes a per-year commitment.
+        Opportunity opp = new Opportunity(Name = 'Total includes the commitment',
+            StageName = 'Closed Won', CloseDate = Date.today(), Type = 'New Business');
+        insertOppSafely(opp);
+        attachSignedFile(opp.Id, 'signed__Order_Form');
+
+        MockAnthropic mock = new MockAnthropic();
+        mock.responseBody = makeAnthropicResponse(new Map<String, Object>{
+            'Type' => 'New Business',
+            'Value_Basis' => 'Annual',
+            'License_Fees' => 345000,
+            'Credit_Commit_Fee' => 410000,
+            'Recurring_Fees_Stated' => 755000,
+            'Credits_Purchased' => 20500000,
+            'Credits_Period' => 'year',
+            'Line_Items' => new List<Object>{
+                new Map<String, Object>{ 'product' => 'Rogo Seats', 'label' => 'Platform Fee', 'quantity' => 230,
+                    'amount' => 345000, 'basis' => 'Annual', 'quote' => 'Platform Fee: USD $345,000 per year' },
+                new Map<String, Object>{ 'product' => 'Paid Credits', 'label' => 'Credit Commitment',
+                    'quantity' => 20500000, 'amount' => 410000, 'basis' => 'Annual', 'period' => 'year',
+                    'quote' => 'Credit Commitment: USD $410,000 per year' } }
+        });
+
+        OrderFormExtractor.Request req = new OrderFormExtractor.Request();
+        req.opportunityId = opp.Id;
+        Test.setMock(HttpCalloutMock.class, mock);
+        Test.startTest();
+        OrderFormExtractor.run(new List<OrderFormExtractor.Request>{ req });
+        Test.stopTest();
+
+        Order_Form_Extraction__c row = [
+            SELECT Annual_Recurring_Revenue__c FROM Order_Form_Extraction__c WHERE Opportunity__c = :opp.Id LIMIT 1
+        ];
+        System.assertEquals(755000, row.Annual_Recurring_Revenue__c, 'the commitment is not added twice');
+    }
+
+    @isTest
+    static void extractionJob_incrementalArrIsNotTheTotalOnAnUpsellOpp() {
+        // A paper kept as another type (here a year-long Pilot) on an Upsell opportunity:
+        // its ARR is the whole position after the deal, so it is not the increase.
+        Opportunity opp = new Opportunity(Name = 'Year-long pilot on an upsell',
+            StageName = 'Closed Won', CloseDate = Date.today(), Type = 'Upsell');
+        insertOppSafely(opp);
+        attachSignedFile(opp.Id, 'signed__Pilot_Order_Form');
+
+        MockAnthropic mock = new MockAnthropic();
+        mock.responseBody = makeAnthropicResponse(new Map<String, Object>{
+            'Type' => 'Pilot',
+            'Value_Basis' => 'Annual',
+            'License_Fees' => 50000,
+            'Recurring_Fees_Stated' => 50000
+        });
+
+        OrderFormExtractor.Request req = new OrderFormExtractor.Request();
+        req.opportunityId = opp.Id;
+        Test.setMock(HttpCalloutMock.class, mock);
+        Test.startTest();
+        OrderFormExtractor.run(new List<OrderFormExtractor.Request>{ req });
+        Test.stopTest();
+
+        Order_Form_Extraction__c row = [
+            SELECT Type__c, Annual_Recurring_Revenue__c, Incremental_ARR__c
+            FROM Order_Form_Extraction__c WHERE Opportunity__c = :opp.Id LIMIT 1
+        ];
+        System.assertEquals('Pilot', row.Type__c);
+        System.assertEquals(50000, row.Annual_Recurring_Revenue__c, 'a 12-month pilot keeps its ARR');
+        System.assertEquals(null, row.Incremental_ARR__c, 'not the total on an Upsell opportunity');
+    }
+
+    @isTest
+    static void extractionJob_incrementIncludesACreditCommitmentItLeftOut() {
+        // Oppenheimer re-read as an Upsell: the order form prices only its own 230 seats
+        // and credits, so its fees are the increment - which must include the commitment.
+        Opportunity opp = new Opportunity(Name = 'Upsell order form with a term credit commitment',
+            StageName = 'Closed Won', CloseDate = Date.today(), Type = 'Upsell');
+        insertOppSafely(opp);
+        attachSignedFile(opp.Id, 'signed__Order_Form');
+
+        MockAnthropic mock = new MockAnthropic();
+        mock.responseBody = makeAnthropicResponse(new Map<String, Object>{
+            'Type' => 'Upsell',
+            'Contract_Start_Date' => '2026-12-15',
+            'Contract_End_Date' => '2027-09-28',
+            'Contract_Length_Months' => 9.5,
+            'Value_Basis' => 'Annual',
+            'Seats_Added' => 230,
+            'License_Fees' => 345000,
+            'Incremental_Recurring_Fees' => 345000,
+            'Total_Contract_Value' => 901575,
+            'Credit_Commit' => true,
+            'Credits_Purchased' => 34564765,
+            'Credits_Period' => 'contract',
+            'Line_Items' => new List<Object>{
+                new Map<String, Object>{ 'product' => 'Rogo Seats', 'label' => 'Platform Fee', 'quantity' => 230,
+                    'amount' => 273125, 'basis' => 'Term', 'quote' => 'Platform Fee: ... a total of USD $273,125' },
+                new Map<String, Object>{ 'product' => 'Paid Credits', 'label' => 'Credit Commitment',
+                    'quantity' => 34564765, 'amount' => 628450, 'basis' => 'Term', 'period' => 'contract',
+                    'quote' => 'Credit Commitment: USD $628,450 for the Initial Subscription Period' } }
+        });
+
+        OrderFormExtractor.Request req = new OrderFormExtractor.Request();
+        req.opportunityId = opp.Id;
+        Test.setMock(HttpCalloutMock.class, mock);
+        Test.startTest();
+        OrderFormExtractor.run(new List<OrderFormExtractor.Request>{ req });
+        Test.stopTest();
+
+        Order_Form_Extraction__c row = [
+            SELECT Type__c, Incremental_ARR__c, Credit_Commit_Fee__c, Extract_Evidence__c
+            FROM Order_Form_Extraction__c WHERE Opportunity__c = :opp.Id LIMIT 1
+        ];
+        System.assertEquals('Upsell', row.Type__c);
+        System.assertNotEquals(null, row.Credit_Commit_Fee__c);
+        System.assertEquals(345000 + row.Credit_Commit_Fee__c, row.Incremental_ARR__c,
+            'the increment = the platform fee + the annualised credit commitment');
+        System.assert(row.Extract_Evidence__c.contains('which the stated fees left out'), row.Extract_Evidence__c);
+    }
+
+    @isTest
+    static void withLeftOutCommit_onlyWhenTheFiguresAgree() {
+        System.assertEquals(1138831.58, OrderFormExtractionJob.withLeftOutCommit(345000, 793831.58, 345000, 1138831.58));
+        System.assertEquals(null, OrderFormExtractionJob.withLeftOutCommit(755000, 410000, 345000, 755000),
+            'the total already has the commitment');
+        System.assertEquals(null, OrderFormExtractionJob.withLeftOutCommit(345000, 793831.58, 345000, 345000),
+            'the lines do not show a commitment');
+        System.assertEquals(null, OrderFormExtractionJob.withLeftOutCommit(184000, 840000, 100000, 940000),
+            'a misread figure is left for the split check');
+        System.assertEquals(null, OrderFormExtractionJob.withLeftOutCommit(345000, null, 345000, 1138831.58));
+        System.assertEquals(null, OrderFormExtractionJob.withLeftOutCommit(null, 793831.58, 345000, 1138831.58));
+    }
+
+    @isTest
     static void extractionJob_computesIncrementalARRForUpsell() {
         // Base Opp has a prior Success extraction with ARR=$118k.
         Opportunity baseOpp = insertOpp('Arma Land', 'Closed Won');
