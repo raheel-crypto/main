@@ -80,6 +80,8 @@ public with sharing class OrderFormReviewer {
     public static Outcome reviewAndSave(Id extractionId, Boolean force) {
         Outcome o = review(extractionId, force);
         save(o);
+        // The review decides part of the verification status (OrderFormVerification).
+        if (o.review != null || o.staleCurrent != null) OrderFormVerification.refresh(new Set<Id>{ extractionId });
         return o;
     }
 

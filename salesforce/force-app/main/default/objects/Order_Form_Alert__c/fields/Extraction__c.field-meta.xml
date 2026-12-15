@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Extraction__c</fullName>
+    <deleteConstraint>SetNull</deleteConstraint>
+    <description>The current extraction the alert is about (updated when the deal is re-read).</description>
+    <label>Extraction</label>
+    <referenceTo>Order_Form_Extraction__c</referenceTo>
+    <relationshipLabel>Order Form Alerts</relationshipLabel>
+    <relationshipName>Order_Form_Alerts</relationshipName>
+    <required>false</required>
+    <trackTrending>false</trackTrending>
+    <type>Lookup</type>
+</CustomField>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Applied__c</fullName>
+    <defaultValue>false</defaultValue>
+    <description>Accepting it wrote the proposed value to the extraction (kept as a human override).</description>
+    <label>Applied</label>
+    <trackTrending>false</trackTrending>
+    <type>Checkbox</type>
+</CustomField>

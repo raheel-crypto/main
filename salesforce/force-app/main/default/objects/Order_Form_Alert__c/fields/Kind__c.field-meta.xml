@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Kind__c</fullName>
+    <description>ARR Mismatch: the paper's ARR (on an upsell, its incremental ARR) differs from the Opportunity's ARR or its Deal Products. TCV Mismatch: the paper's stated total differs from the Opportunity's TCV. Seats Mismatch: seats (on an upsell, seats added) differ from the Opportunity. Lines Mismatch: the paper's product lines do not add up to its ARR. Extraction Failed: a Closed Won deal's paper could not be read. Daily Digest: the morning summary.</description>
+    <label>Kind</label>
+    <required>false</required>
+    <type>Picklist</type>
+    <valueSet>
+        <restricted>true</restricted>
+        <valueSetDefinition>
+            <sorted>false</sorted>
+            <value><fullName>ARR Mismatch</fullName><default>false</default><label>ARR Mismatch</label></value>
+            <value><fullName>TCV Mismatch</fullName><default>false</default><label>TCV Mismatch</label></value>
+            <value><fullName>Seats Mismatch</fullName><default>false</default><label>Seats Mismatch</label></value>
+            <value><fullName>Lines Mismatch</fullName><default>false</default><label>Lines Mismatch</label></value>
+            <value><fullName>Extraction Failed</fullName><default>false</default><label>Extraction Failed</label></value>
+            <value><fullName>Daily Digest</fullName><default>false</default><label>Daily Digest</label></value>
+        </valueSetDefinition>
+    </valueSet>
+</CustomField>

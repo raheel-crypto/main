@@ -1,0 +1,91 @@
+<template>
+    <lightning-card title="Review and verification" icon-name="utility:check">
+        <div slot="actions">
+            <lightning-button label="Re-review" onclick={handleRereview} disabled={busy}></lightning-button>
+        </div>
+        <div class="slds-p-horizontal_medium">
+            <template lwc:if={error}>
+                <p class="slds-text-color_error">{error}</p>
+            </template>
+            <template lwc:if={screen}>
+                <div class="slds-m-bottom_x-small">
+                    <span class={statusClass}>{statusLabel}</span>
+                    <span class="slds-m-left_small slds-text-color_weak">{reviewLine}</span>
+                </div>
+                <ul class="slds-list_dotted slds-m-bottom_small">
+                    <template for:each={notes} for:item="n">
+                        <li key={n.key}>{n.text}</li>
+                    </template>
+                </ul>
+
+                <template lwc:if={hasAlerts}>
+                    <h3 class="slds-text-heading_small slds-m-vertical_x-small">Alerts</h3>
+                    <template for:each={alerts} for:item="a">
+                        <div key={a.id} class="slds-box slds-box_x-small slds-m-bottom_x-small">
+                            <span class={a.badge}>{a.severity}</span>
+                            <strong class="slds-m-left_x-small">{a.kind}</strong>
+                            <span class="slds-m-left_x-small slds-text-color_weak">{a.status}</span>
+                            <p class="slds-m-top_xx-small">{a.message}</p>
+                            <lightning-button variant="base" label="Mute this alert" data-id={a.id}
+                                onclick={handleMute} disabled={busy}></lightning-button>
+                        </div>
+                    </template>
+                </template>
+
+                <h3 class="slds-text-heading_small slds-m-vertical_x-small">Findings to decide ({openCount})</h3>
+                <template lwc:if={hasOpen}>
+                    <template for:each={openFindings} for:item="f">
+                        <div key={f.id} class="slds-box slds-box_x-small slds-m-bottom_small">
+                            <div>
+                                <span class={f.badge}>{f.severity}</span>
+                                <strong class="slds-m-left_x-small">{f.fieldLabel}</strong>
+                                <span class="slds-m-left_x-small slds-text-color_weak">{f.meta}</span>
+                            </div>
+                            <template lwc:if={f.explanation}>
+                                <p class="slds-m-top_xx-small">{f.explanation}</p>
+                            </template>
+                            <dl class="slds-dl_horizontal slds-m-top_xx-small">
+                                <dt class="slds-dl_horizontal__label">Now</dt>
+                                <dd class="slds-dl_horizontal__detail">{f.currentDisplay}</dd>
+                                <dt class="slds-dl_horizontal__label">Proposed</dt>
+                                <dd class="slds-dl_horizontal__detail">{f.proposedDisplay}</dd>
+                            </dl>
+                            <template lwc:if={f.evidence}>
+                                <p class="slds-text-body_small slds-text-color_weak slds-m-top_xx-small">{f.evidence}</p>
+                            </template>
+                            <template lwc:if={f.isSet}>
+                                <lightning-input label="Value to write (edit if needed)" value={f.proposedValue}
+                                    data-id={f.id} onchange={handleValue}></lightning-input>
+                            </template>
+                            <template lwc:if={f.showManual}>
+                                <p class="slds-text-body_small slds-m-top_xx-small">{f.manualNote}</p>
+                            </template>
+                            <lightning-input label="Note (required to dismiss)" data-id={f.id}
+                                onchange={handleNote}></lightning-input>
+                            <div class="slds-m-top_x-small">
+                                <lightning-button variant="brand" label={f.acceptLabel} data-id={f.id}
+                                    onclick={handleAccept} disabled={busy}></lightning-button>
+                                <lightning-button class="slds-m-left_x-small" label="Dismiss" data-id={f.id}
+                                    onclick={handleDismiss} disabled={busy}></lightning-button>
+                            </div>
+                        </div>
+                    </template>
+                </template>
+                <template lwc:else>
+                    <p class="slds-text-color_weak">No open findings.</p>
+                </template>
+
+                <template lwc:if={hasDecided}>
+                    <lightning-button variant="base" label={decidedToggleLabel} onclick={toggleDecided}></lightning-button>
+                    <template lwc:if={showDecided}>
+                        <template for:each={decidedFindings} for:item="d">
+                            <p key={d.id} class="slds-text-body_small slds-m-top_xx-small">
+                                {d.status}: {d.fieldLabel} - {d.note}
+                            </p>
+                        </template>
+                    </template>
+                </template>
+            </template>
+        </div>
+    </lightning-card>
+</template>

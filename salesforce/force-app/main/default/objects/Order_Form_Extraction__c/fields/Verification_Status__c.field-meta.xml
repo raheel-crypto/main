@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Verification_Status__c</fullName>
+    <description>Verified: the paper agrees with the Opportunity (ARR, TCV, seats) and its current review is clear or every high finding was decided. Needs Review: an open alert, an open high finding, or an incomplete review. Unverified: not read successfully, or not reviewed yet (or its review is out of date). Set by OrderFormVerification.</description>
+    <label>Verification Status</label>
+    <required>false</required>
+    <type>Picklist</type>
+    <valueSet>
+        <restricted>true</restricted>
+        <valueSetDefinition>
+            <sorted>false</sorted>
+            <value><fullName>Verified</fullName><default>false</default><label>Verified</label></value>
+            <value><fullName>Needs Review</fullName><default>false</default><label>Needs Review</label></value>
+            <value><fullName>Unverified</fullName><default>false</default><label>Unverified</label></value>
+        </valueSetDefinition>
+    </valueSet>
+</CustomField>

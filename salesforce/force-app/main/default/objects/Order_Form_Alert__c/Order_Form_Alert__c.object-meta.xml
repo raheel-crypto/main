@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomObject xmlns="http://soap.sforce.com/2006/04/metadata">
+    <allowInChatterGroups>false</allowInChatterGroups>
+    <compactLayoutAssignment>SYSTEM</compactLayoutAssignment>
+    <deploymentStatus>Deployed</deploymentStatus>
+    <description>Something about a deal's order form extraction that a person should look at: its ARR, TCV or seats differ from the Opportunity or its Deal Products, its product lines do not add up, or the extraction failed; plus one Daily Digest a day. Created by OrderFormVerification (one record per distinct discrepancy, keyed by Key__c, so a re-read with the same values never alerts twice) and resolved automatically when the values agree again. New alerts are sent to Slack by the Merlin integration, which sets Status to Sent or Failed.</description>
+    <enableActivities>false</enableActivities>
+    <enableBulkApi>true</enableBulkApi>
+    <enableFeeds>false</enableFeeds>
+    <enableHistory>true</enableHistory>
+    <enableLicensing>false</enableLicensing>
+    <enableReports>true</enableReports>
+    <enableSearch>false</enableSearch>
+    <enableSharing>true</enableSharing>
+    <enableStreamingApi>true</enableStreamingApi>
+    <externalSharingModel>Private</externalSharingModel>
+    <label>Order Form Alert</label>
+    <nameField>
+        <displayFormat>OFA-{000000}</displayFormat>
+        <label>Order Form Alert Number</label>
+        <trackHistory>false</trackHistory>
+        <type>AutoNumber</type>
+    </nameField>
+    <pluralLabel>Order Form Alerts</pluralLabel>
+    <searchLayouts/>
+    <sharingModel>ReadWrite</sharingModel>
+    <visibility>Public</visibility>
+</CustomObject>

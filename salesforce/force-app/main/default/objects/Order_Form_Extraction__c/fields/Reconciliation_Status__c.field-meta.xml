@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Reconciliation_Status__c</fullName>
+    <description>The paper against the Opportunity and its Deal Products: ARR (on an upsell, incremental ARR), TCV, seats and contract dates.</description>
+    <label>Reconciliation Status</label>
+    <required>false</required>
+    <type>Picklist</type>
+    <valueSet>
+        <restricted>true</restricted>
+        <valueSetDefinition>
+            <sorted>false</sorted>
+            <value><fullName>Matches</fullName><default>false</default><label>Matches</label></value>
+            <value><fullName>Differs</fullName><default>false</default><label>Differs</label></value>
+            <value><fullName>Not Compared</fullName><default>false</default><label>Not Compared</label></value>
+        </valueSetDefinition>
+    </valueSet>
+</CustomField>
