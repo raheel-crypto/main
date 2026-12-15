@@ -122,10 +122,12 @@ public with sharing class OrderFormFindingActions {
                 String raw = f.Correction_Action__c == 'Clear Value' ? null
                     : (String.isNotBlank(value) ? value : f.Proposed_Value__c);
                 Object newValue = OrderFormOverrides.typed(d, raw);
-                Order_Form_Extraction__c cur = Database.query(
+                Id extractionId = f.Extraction__c;
+                List<SObject> found = Database.query(
                     'SELECT Id, Human_Overrides__c, Applied_Contract__c, ' + apiField
-                    + ' FROM Order_Form_Extraction__c WHERE Id = \'' + String.escapeSingleQuotes(f.Extraction__c) + '\''
+                    + ' FROM Order_Form_Extraction__c WHERE Id = :extractionId'
                 );
+                Order_Form_Extraction__c cur = (Order_Form_Extraction__c) found[0];
                 Map<String, OrderFormOverrides.Entry> entries = OrderFormOverrides.parse(cur.Human_Overrides__c);
                 OrderFormOverrides.Entry entry = new OrderFormOverrides.Entry();
                 entry.value = raw;

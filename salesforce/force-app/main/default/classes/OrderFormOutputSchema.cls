@@ -268,10 +268,10 @@ public with sharing class OrderFormOutputSchema {
     // A list of objects: "" -> null, numbers and true/false typed; an empty list -> null.
     private static Object items(Object v) {
         if (!(v instanceof List<Object>)) return v;
-        List<Object> list = (List<Object>) v;
-        if (list.isEmpty()) return null;
+        List<Object> rows = (List<Object>) v;
+        if (rows.isEmpty()) return null;
         List<Object> out = new List<Object>();
-        for (Object o : list) {
+        for (Object o : rows) {
             if (!(o instanceof Map<String, Object>)) {
                 out.add(o);
                 continue;
@@ -288,8 +288,8 @@ public with sharing class OrderFormOutputSchema {
         return out;
     }
 
-    private static Object subprocessors(Object list, Object note) {
-        Object named = items(list);
+    private static Object subprocessors(Object named0, Object note) {
+        Object named = items(named0);
         if (named != null) return named;
         String s = note instanceof String ? ((String) note).trim() : null;
         return String.isBlank(s) ? null : s;
