@@ -815,7 +815,7 @@ private class OrderFormExtractorTest {
         System.assertEquals(false, row.Lines_Mismatch__c);
         System.assertEquals(row.Annual_Recurring_Revenue__c, row.Incremental_ARR__c,
             'new business: the increase is the whole ARR');
-        System.assert(row.Extract_Evidence__c.contains('which the stated total left out'), row.Extract_Evidence__c);
+        System.assert(row.Extract_Evidence__c.contains('which the stated fees left out'), row.Extract_Evidence__c);
         System.assert(!row.Extract_Evidence__c.contains('one component is misread'), row.Extract_Evidence__c);
         if (row.Contract_Length_Months__c == 9.5) {
             System.assertEquals(1138831.58, row.Annual_Recurring_Revenue__c);

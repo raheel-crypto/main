@@ -107,6 +107,8 @@ public with sharing class OrderFormVerification {
     private static void check(Set<Id> extractionIds) {
         List<Order_Form_Extraction__c> rows = [
             SELECT Id, Name, Opportunity__c, Is_Current__c, Extraction_Status__c, Type__c, Error_Message__c,
+                   Verification_Status__c, Verification_Notes__c, Reconciliation_Status__c, Reconciliation_Notes__c,
+                   Verification_Checked_At__c,
                    Annual_Recurring_Revenue__c, Incremental_ARR__c, Total_Contract_Value__c,
                    Seat_Licenses__c, Seats_Added__c, Contract_Start_Date__c, Contract_End_Date__c,
                    Lines_Mismatch__c, Lines_Recurring_Annual__c,
@@ -236,14 +238,22 @@ public with sharing class OrderFormVerification {
             }
             String reconStatus = !readOk ? 'Not Compared'
                 : (hasDifference(found) ? 'Differs' : (recon.isEmpty() ? 'Not Compared' : 'Matches'));
-            updates.add(new Order_Form_Extraction__c(
-                Id = r.Id,
-                Verification_Status__c = status,
-                Verification_Notes__c = String.join(why, '\n').left(32768),
-                Reconciliation_Status__c = reconStatus,
-                Reconciliation_Notes__c = recon.isEmpty() ? null : String.join(recon, '\n').left(32768),
-                Verification_Checked_At__c = System.now()
-            ));
+            String whyText = String.join(why, '\n').left(32768);
+            String reconText = recon.isEmpty() ? null : String.join(recon, '\n').left(32768);
+            // Saved only when something changed: a check that finds the same never touches the
+            // extraction (the hourly run picks deals by LastModifiedDate, so it would loop).
+            if (r.Verification_Checked_At__c == null || r.Verification_Status__c != status
+                    || r.Verification_Notes__c != whyText || r.Reconciliation_Status__c != reconStatus
+                    || r.Reconciliation_Notes__c != reconText) {
+                updates.add(new Order_Form_Extraction__c(
+                    Id = r.Id,
+                    Verification_Status__c = status,
+                    Verification_Notes__c = whyText,
+                    Reconciliation_Status__c = reconStatus,
+                    Reconciliation_Notes__c = reconText,
+                    Verification_Checked_At__c = System.now()
+                ));
+            }
         }
 
         // Open alerts for these deals that no longer apply: resolved.

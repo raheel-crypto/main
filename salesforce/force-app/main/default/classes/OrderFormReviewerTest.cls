@@ -281,10 +281,12 @@ private class OrderFormReviewerTest {
         System.assert(mock.lastRequest.contains('DETERMINISTIC CHECKS'));
         System.assert(mock.lastRequest.contains('L2:Paid Credits'));
 
-        // Shadow mode: the extraction and its product lines are untouched.
+        // Shadow mode: the extracted values and product lines are untouched (only the verification
+        // status, OrderFormVerification, may change after a review).
         Order_Form_Extraction__c after = [SELECT Renewal_Terms__c, Annual_Recurring_Revenue__c, Line_Items__c, LastModifiedDate
                                           FROM Order_Form_Extraction__c WHERE Id = :row.Id];
-        System.assertEquals(before.LastModifiedDate, after.LastModifiedDate);
+        System.assertEquals(before.Renewal_Terms__c, after.Renewal_Terms__c);
+        System.assertEquals(before.Annual_Recurring_Revenue__c, after.Annual_Recurring_Revenue__c);
         System.assertEquals(before.Line_Items__c, after.Line_Items__c);
         System.assertEquals(lineIds, new Map<Id, Order_Form_Line__c>([SELECT Id FROM Order_Form_Line__c WHERE Extraction__c = :row.Id]).keySet());
         System.assertEquals(rev.Input_Hash__c, OrderFormReviewer.versionsOf(row.Id).get('input'));
