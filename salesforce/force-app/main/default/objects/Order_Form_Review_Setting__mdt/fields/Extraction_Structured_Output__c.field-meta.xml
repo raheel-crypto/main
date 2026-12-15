@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Extraction_Structured_Output__c</fullName>
+    <description>On: the extraction call enforces its reply format with structured outputs (OrderFormOutputSchema) - always valid JSON, valid picklist values, every key present. Off: the reply is free JSON, as before. Read back into the same shape either way. Try it first with scripts/apex/trialStructuredOutputs.apex.</description>
+    <fieldManageability>DeveloperControlled</fieldManageability>
+    <label>Extraction Structured Output</label>
+    <defaultValue>false</defaultValue>
+    <type>Checkbox</type>
+</CustomField>

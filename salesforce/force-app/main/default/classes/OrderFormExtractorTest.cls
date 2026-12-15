@@ -47,8 +47,10 @@ private class OrderFormExtractorTest {
         public Integer statusCode = 200;
         public String responseBody;
         public Integer callCount = 0;
+        public String lastBody;
         public HttpResponse respond(HttpRequest req) {
             callCount++;
+            if (req.getMethod() == 'POST') lastBody = req.getBody();
             HttpResponse r = new HttpResponse();
             r.setStatusCode(statusCode);
             r.setHeader('Content-Type', 'application/json');
@@ -963,6 +965,108 @@ private class OrderFormExtractorTest {
             'credits only: the commitment is the recurring fee');
         System.assertEquals(null, OrderFormExtractionJob.withCommitCounted(null, 46000, 0, null, false, false));
         System.assertEquals(null, OrderFormExtractionJob.withCommitCounted(345000, null, 345000, null, false, true));
+    }
+
+    // ===== Structured outputs (OrderFormOutputSchema) =====
+
+    @isTest
+    static void extractionJob_structuredOutput_sendsTheSchemaAndReadsTheReplyBack() {
+        Opportunity opp = new Opportunity(Name = 'Structured read', StageName = 'Closed Won', CloseDate = Date.today(),
+            Type = 'New Business');
+        insertOppSafely(opp);
+        attachSignedFile(opp.Id, 'signed__Order_Form');
+
+        MockAnthropic mock = new MockAnthropic();
+        mock.responseBody = makeAnthropicResponseRaw(new Map<String, Object>{
+            '_format' => 'structured-v1',
+            '_is_amendment' => false,
+            'Documents' => new List<Object>{ new Map<String, Object>{ 'file' => 'FILE 1 (CURRENT DEAL): signed__Order_Form',
+                'group' => 'Current', 'class' => 'Order Form', 'components' => new List<Object>{ 'Order Form' } } },
+            'Type' => 'New Business',
+            'Contract_Start_Date' => '2026-01-01',
+            'Contract_End_Date' => '',
+            'Contract_Length_Months' => '12',
+            'Value_Basis' => 'Annual',
+            'Seat_Licenses' => '20',
+            'License_Fees' => '120,000',
+            'Recurring_Fees_Stated' => '120000',
+            'Total_Contract_Value' => '120000',
+            'ELA' => 'false',
+            'Paid_Trial' => '',
+            'Renewal_Terms' => 'Auto-renew (30-day)',
+            'Special_Terms' => '',
+            'Line_Items' => new List<Object>(),
+            'Sub_Processor_List' => new List<Object>(),
+            'Sub_Processor_List_Note' => 'By reference: https://rogo.ai/subprocessors',
+            'Issues' => new List<Object>(),
+            'Extract_Evidence' => new List<Object>{
+                new Map<String, Object>{ 'field' => 'License_Fees', 'clause' => 'Fees',
+                    'quote' => 'Platform Fee: USD $120,000 per year', 'note' => '' },
+                new Map<String, Object>{ 'field' => 'Renewal_Terms', 'clause' => 'Term',
+                    'quote' => 'non-renewal at least thirty (30) days', 'note' => '' }
+            }
+        });
+
+        OrderFormExtractionJob.structuredOverride = true;
+        OrderFormExtractor.Request req = new OrderFormExtractor.Request();
+        req.opportunityId = opp.Id;
+        Test.setMock(HttpCalloutMock.class, mock);
+        Test.startTest();
+        OrderFormExtractor.run(new List<OrderFormExtractor.Request>{ req });
+        Test.stopTest();
+
+        System.assert(mock.lastBody.contains('"output_config"') && mock.lastBody.contains('"json_schema"'),
+            'the schema is sent');
+        System.assert(mock.lastBody.contains('The reply format is enforced by a schema'), 'and the format instruction');
+        Order_Form_Extraction__c row = [
+            SELECT Extraction_Status__c, License_Fees__c, Seat_Licenses__c, Annual_Recurring_Revenue__c, Renewal_Terms__c,
+                   Sub_Processor_List__c, Extract_Evidence__c, Special_Terms__c, Contract_End_Date__c, Model__c
+            FROM Order_Form_Extraction__c WHERE Opportunity__c = :opp.Id LIMIT 1
+        ];
+        System.assertEquals(120000, row.License_Fees__c);
+        System.assertEquals(20, row.Seat_Licenses__c);
+        System.assertEquals(120000, row.Annual_Recurring_Revenue__c);
+        System.assertEquals('Auto-renew (30-day)', row.Renewal_Terms__c);
+        System.assertEquals(null, row.Special_Terms__c, '"" is null');
+        System.assertNotEquals(null, row.Contract_End_Date__c, 'derived from the start and the term, as before');
+        System.assert(row.Sub_Processor_List__c.contains('By reference'), row.Sub_Processor_List__c);
+        System.assert(row.Extract_Evidence__c.contains('Platform Fee: USD $120,000 per year'), row.Extract_Evidence__c);
+        System.assert(row.Model__c.endsWith('(structured)'), row.Model__c);
+    }
+
+    @isTest
+    static void extractionJob_freeJsonByDefault() {
+        Opportunity opp = insertOpp('Free JSON read', 'Closed Won');
+        attachSignedFile(opp.Id, 'signed__Order_Form');
+        MockAnthropic mock = new MockAnthropic();
+        mock.responseBody = makeAnthropicResponse(new Map<String, Object>{ 'Type' => 'New Business', 'License_Fees' => 1000 });
+        OrderFormExtractionJob.structuredOverride = false;
+        OrderFormExtractor.Request req = new OrderFormExtractor.Request();
+        req.opportunityId = opp.Id;
+        Test.setMock(HttpCalloutMock.class, mock);
+        Test.startTest();
+        OrderFormExtractor.run(new List<OrderFormExtractor.Request>{ req });
+        Test.stopTest();
+        System.assert(!mock.lastBody.contains('"output_config"'), 'no schema when it is off');
+        System.assertEquals(1000, [SELECT License_Fees__c FROM Order_Form_Extraction__c WHERE Opportunity__c = :opp.Id LIMIT 1]
+            .License_Fees__c);
+    }
+
+    @isTest
+    static void structuredTrial_savesANonCurrentRead() {
+        Opportunity opp = insertOpp('Trial read', 'Closed Won');
+        attachSignedFile(opp.Id, 'signed__Order_Form');
+        MockAnthropic mock = new MockAnthropic();
+        mock.responseBody = makeAnthropicResponse(new Map<String, Object>{ 'Type' => 'New Business', 'License_Fees' => 1000 });
+        Test.setMock(HttpCalloutMock.class, mock);
+        Test.startTest();
+        System.enqueueJob(new OrderFormStructuredTrial(new List<Id>{ opp.Id }));
+        Test.stopTest();
+        Order_Form_Extraction__c row = [SELECT Is_Current__c, Model__c, License_Fees__c FROM Order_Form_Extraction__c
+                                        WHERE Opportunity__c = :opp.Id];
+        System.assertEquals(false, row.Is_Current__c, 'a trial read never becomes current');
+        System.assert(row.Model__c.contains(OrderFormStructuredTrial.TAG_FREE), row.Model__c);
+        System.assertEquals(null, OrderFormExtractionJob.structuredOverride, 'the switch is put back');
     }
 
     @isTest

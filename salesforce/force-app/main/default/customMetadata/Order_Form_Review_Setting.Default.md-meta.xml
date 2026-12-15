@@ -58,4 +58,8 @@
         <field>History_Model__c</field>
         <value xsi:type="xsd:string">claude-sonnet-5-5</value>
     </values>
+    <values>
+        <field>Extraction_Structured_Output__c</field>
+        <value xsi:type="xsd:boolean">false</value>
+    </values>
 </CustomMetadata>

@@ -7,6 +7,8 @@
  *    review the new or out-of-date extractions of the last Sweep_Days__c days
  *    (OrderFormReviewBatch, when the reviewer is on). A job still running is
  *    left to finish.
+ *    While the extraction's structured output is on, it also keeps the schema
+ *    compiled (OrderFormSchemaWarmJob).
  *  - 'digest': the morning summary alert (OrderFormVerification.dailyDigest).
  */
 public with sharing class OrderFormScheduledWork implements Callable {
@@ -29,6 +31,10 @@ public with sharing class OrderFormScheduledWork implements Callable {
         if (OrderFormReviewer.isOn() && !running('OrderFormReviewBatch')) {
             Database.executeBatch(new OrderFormReviewBatch(), 1);
             started.add('review sweep');
+        }
+        if (OrderFormExtractionJob.structuredOn() && !Test.isRunningTest()) {
+            System.enqueueJob(new OrderFormSchemaWarmJob());
+            started.add('schema warm-up');
         }
         return started.isEmpty() ? 'Nothing started (jobs still running).' : 'Started: ' + String.join(started, ', ') + '.';
     }

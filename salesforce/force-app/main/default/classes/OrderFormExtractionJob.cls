@@ -118,6 +118,7 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             List<ContentVersion> baseFiles = new List<ContentVersion>();
             String body = chosen.isEmpty() ? null
                 : buildRequestBody(chosen, opportunityId, parentOpp, currentFiles, baseFiles, skipped);
+            if (body != null && structuredOn()) row.Model__c = (MODEL + ' (structured)').left(80);
 
             // Flag the row whenever any file was excluded (unsupported type, over
             // the per-file cap, or dropped for the size/heap budget) so a possibly
@@ -811,8 +812,34 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                     'cache_control' => new Map<String, Object>{ 'type' => 'ephemeral' } }
             });
         }
+        String instruction = EXTRACT_INSTRUCTION;
+        if (structuredOn()) {
+            // The reply format is enforced (OrderFormOutputSchema): always valid JSON, valid picklist
+            // values, every key present. parseAssistantJson turns it back into the usual shape.
+            shell.put('output_config', new Map<String, Object>{
+                'format' => new Map<String, Object>{ 'type' => 'json_schema', 'schema' => OrderFormOutputSchema.schema() }
+            });
+            instruction += OrderFormOutputSchema.INSTRUCTION;
+        }
         return assembleBody(chosen, currentOppId, parentOpp, currentFilesOut, baseFilesOut, skippedOut, shell,
-            null, EXTRACT_INSTRUCTION);
+            null, instruction);
+    }
+
+    /**
+     * Whether the extraction call enforces its reply format with structured outputs:
+     * structuredOverride when set (tests, the side-by-side trial), else the Default
+     * Order Form Review Setting's Extraction_Structured_Output__c.
+     */
+    public static Boolean structuredOverride;
+
+    public static Boolean structuredOn() {
+        if (structuredOverride != null) return structuredOverride;
+        Order_Form_Review_Setting__mdt s = OrderFormReviewer.settings();
+        return s != null && s.Extraction_Structured_Output__c == true;
+    }
+
+    public static String modelName() {
+        return MODEL;
     }
 
     private static final String EXTRACT_INSTRUCTION =
@@ -1038,7 +1065,8 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         if (!(parsed instanceof Map<String, Object>)) {
             throw new OrderFormException('Extracted JSON was not an object.');
         }
-        return (Map<String, Object>) parsed;
+        // A reply in the enforced format (OrderFormOutputSchema) is read back into the usual shape.
+        return OrderFormOutputSchema.normalize((Map<String, Object>) parsed);
     }
 
     // The JSON object in the reply, tolerating prose before or after it and a
