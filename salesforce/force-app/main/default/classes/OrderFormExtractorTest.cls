@@ -941,16 +941,28 @@ private class OrderFormExtractorTest {
     }
 
     @isTest
-    static void withLeftOutCommit_onlyWhenTheFiguresAgree() {
-        System.assertEquals(1138831.58, OrderFormExtractionJob.withLeftOutCommit(345000, 793831.58, 345000, 1138831.58));
-        System.assertEquals(null, OrderFormExtractionJob.withLeftOutCommit(755000, 410000, 345000, 755000),
-            'the total already has the commitment');
-        System.assertEquals(null, OrderFormExtractionJob.withLeftOutCommit(345000, 793831.58, 345000, 345000),
-            'the lines do not show a commitment');
-        System.assertEquals(null, OrderFormExtractionJob.withLeftOutCommit(184000, 840000, 100000, 940000),
-            'a misread figure is left for the split check');
-        System.assertEquals(null, OrderFormExtractionJob.withLeftOutCommit(345000, null, 345000, 1138831.58));
-        System.assertEquals(null, OrderFormExtractionJob.withLeftOutCommit(null, 793831.58, 345000, 1138831.58));
+    static void withCommitCounted_creditCommitmentsAreAlwaysArr() {
+        // (figure, commitment a year, licence + hosting + other fees a year, lines a year, lines price credits, own paper)
+        System.assertEquals(1138831.58, OrderFormExtractionJob.withCommitCounted(345000, 793831.58, 345000, 1138831.58, true, true),
+            'Oppenheimer: the platform fee alone');
+        System.assertEquals(1138831.58, OrderFormExtractionJob.withCommitCounted(345000, 793831.58, 345000, null, false, true),
+            'no lines: still added');
+        System.assertEquals(420414, OrderFormExtractionJob.withCommitCounted(100000, 320414, 100000, null, false, false),
+            'an amendment\'s increment that is exactly its licence fee');
+        System.assertEquals(null, OrderFormExtractionJob.withCommitCounted(755000, 410000, 345000, 755000, true, true),
+            'the lines price the credits and add up to the total: already counted');
+        System.assertEquals(null, OrderFormExtractionJob.withCommitCounted(184000, 840000, 100000, null, false, true),
+            'a figure that does not add up is left for the split check');
+        System.assertEquals(420414, OrderFormExtractionJob.withCommitCounted(100000, 320414, 0, null, false, true),
+            'no licence read: a figure below the commitment cannot include it');
+        System.assertEquals(null, OrderFormExtractionJob.withCommitCounted(100000, 320414, 0, null, false, false),
+            'not guessed on an amendment');
+        System.assertEquals(null, OrderFormExtractionJob.withCommitCounted(80000, 80000, 0, null, false, true),
+            'the figure is the commitment');
+        System.assertEquals(46000, OrderFormExtractionJob.withCommitCounted(null, 46000, 0, null, false, true),
+            'credits only: the commitment is the recurring fee');
+        System.assertEquals(null, OrderFormExtractionJob.withCommitCounted(null, 46000, 0, null, false, false));
+        System.assertEquals(null, OrderFormExtractionJob.withCommitCounted(345000, null, 345000, null, false, true));
     }
 
     @isTest
@@ -3378,7 +3390,8 @@ private class OrderFormExtractorTest {
         System.assertEquals(16020723, row.Credits_Added__c, 'The credits the supplement buys, not 16,020,723 - 11,821,400');
         System.assertEquals(null, row.Credits_Per_Year__c, 'Only an increment was priced');
         System.assertEquals(0.02, row.Credit_Rate__c, '320,414 / 16,020,723 for the term, not annualised');
-        System.assertEquals(100000, row.Incremental_ARR__c);
+        System.assertEquals(420414, row.Incremental_ARR__c,
+            'The 40 users\' 100,000 + the 320,414 credit commitment: credit commitments are always ARR');
         System.assertEquals(300, row.Resulting_Seats__c);
         System.assertEquals(40, row.Seat_Licenses__c, 'The seats on this order form');
         System.assertEquals(40, row.Seats_Added__c);

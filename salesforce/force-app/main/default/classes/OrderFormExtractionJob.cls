@@ -2104,42 +2104,52 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         Boolean scaled = basis == 'Term' || basis == 'Monthly' || basis == 'Quarterly';
         String termNote = basisNote(basis, months);
 
-        // Oppenheimer: "Platform Fee: USD $345,000 per year" beside "Credit Commitment:
-        // USD $628,450 for the Initial Subscription Period". The paper's fees are given in
-        // one basis, so the stated recurring total was the licence alone and ARR left out
-        // the commitment. A credit commitment is recurring revenue: on a paper that is not
-        // an amendment, when its recurring figure - the total, or on an upsell the
-        // increment it prices - is exactly the licence, hosting and other recurring fees
-        // and the paper's own lines add up to that plus the commitment, the commitment
-        // (annualised) is added to that figure.
+        // Credit commitments are always ARR (Raheel, 15 Dec 2026). Oppenheimer: "Platform
+        // Fee: USD $345,000 per year" beside "Credit Commitment: USD $628,450 for the Initial
+        // Subscription Period". The paper's fees are given in one basis, so the stated
+        // recurring total was the platform fee alone and ARR left out the commitment. The
+        // paper's recurring figure - its total, or on an upsell the increment it prices - is
+        // checked for the commitment (withCommitCounted) and, when it was left out, the
+        // annualised commitment is added. A figure that may already include it is left as
+        // stated; checkStatedSplit and the review flag one that does not add up.
         String commitNote = null;
         Boolean commitInIncrement = false;
-        if (row.Is_Amendment__c != true && row.License_Fees__c != null) {
-            Decimal commitAnnual = (row.Credit_Commit_Fee__c != null && row.Credit_Commit_Fee__c > 0)
-                ? row.Credit_Commit_Fee__c
-                : OrderFormLines.annualFor(lines, new Set<String>{ 'Paid Credits' });
+        Decimal commitAnnual = (row.Credit_Commit_Fee__c != null && row.Credit_Commit_Fee__c > 0)
+            ? row.Credit_Commit_Fee__c
+            : OrderFormLines.annualFor(lines, new Set<String>{ 'Paid Credits' });
+        if (commitAnnual != null && commitAnnual > 0) {
             Decimal hosting = row.Platform_Connection_Fee__c != null
                 ? annualiseFee(row.Platform_Connection_Fee__c, basis, months)
                 : OrderFormLines.annualFor(lines, new Set<String>{ 'Hosting' });
             Decimal withoutCommit = nz(annualiseFee(row.License_Fees__c, basis, months)) + nz(hosting)
                 + nz(OrderFormLines.annualFor(lines, OrderFormLines.OTHER_RECURRING));
             Decimal lineTotal = OrderFormLines.recurringAnnual(lines);
+            Decimal creditLines = OrderFormLines.annualFor(lines, new Set<String>{ 'Paid Credits' });
+            Boolean linesPriceCredits = creditLines != null && creditLines > 0;
+            // Only a paper that is not an amendment may be read further: a rider can
+            // restate the whole contract's commitment beside the change it prices.
+            Boolean ownPaper = !isAmend && row.Is_Amendment__c != true;
             Decimal feesAlone = totalAnnual;
-            Decimal feesWithCommit = withLeftOutCommit(totalAnnual, commitAnnual, withoutCommit, lineTotal);
+            Decimal feesWithCommit = (totalAnnual == null && incAnnual != null) ? null
+                : withCommitCounted(totalAnnual, commitAnnual, withoutCommit, lineTotal, linesPriceCredits, ownPaper);
             if (feesWithCommit != null) {
                 totalAnnual = feesWithCommit;
             } else if (isAmend) {
                 feesAlone = incAnnual;
-                feesWithCommit = withLeftOutCommit(incAnnual, commitAnnual, withoutCommit, lineTotal);
+                feesWithCommit = withCommitCounted(incAnnual, commitAnnual, withoutCommit, lineTotal,
+                    linesPriceCredits, false);
                 if (feesWithCommit != null) {
                     incAnnual = feesWithCommit;
                     commitInIncrement = true;
                 }
             }
             if (feesWithCommit != null) {
-                commitNote = 'Recurring fees ' + feesAlone + ' a year (licence, hosting and other recurring fees) + '
-                    + 'credit commitment ' + commitAnnual + ' a year, which the stated fees left out = '
-                    + feesWithCommit + ' per year; the order form\'s lines add up to ' + lineTotal + '.';
+                commitNote = (feesAlone == null
+                        ? 'No recurring fee besides the credit commitment ' + commitAnnual + ' a year'
+                        : 'Recurring fees ' + feesAlone + ' a year + credit commitment ' + commitAnnual
+                            + ' a year, which the stated fees left out')
+                    + ' = ' + feesWithCommit + ' per year (credit commitments are always ARR)'
+                    + (lineTotal == null ? '.' : '; the order form\'s lines add up to ' + lineTotal + '.');
                 d.commitAddedToArr = true;
             }
         }
@@ -2444,20 +2454,26 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         return null;
     }
 
-    // A recurring figure (a year's fees) plus a credit commitment it left out: when the
-    // figure is exactly the fees without the commitment and the order form's lines add up
-    // to it with the commitment. Null when that is not the case.
+    // A year's recurring figure with the credit commitment counted (credit commitments are
+    // always ARR), or null when the figure already counts it or it cannot be told:
+    //  - the order form's lines price the credits and add up to the figure: counted;
+    //  - the figure is exactly the licence, hosting and other recurring fees: left out;
+    //  - ownPaper only (not an amendment), with no licence or hosting fee read: a figure
+    //    below the commitment cannot include it, and no figure at all means the
+    //    commitment is the only recurring fee.
     @TestVisible
-    private static Decimal withLeftOutCommit(Decimal figure, Decimal commitAnnual, Decimal withoutCommit,
-                                             Decimal lineTotal) {
-        if (figure == null || commitAnnual == null || commitAnnual <= 0 || withoutCommit == null
-                || withoutCommit <= 0 || lineTotal == null) {
-            return null;
-        }
-        Decimal withCommit = figure + commitAnnual;
-        Boolean figureIsFeesAlone = (figure - withoutCommit).abs() <= Math.max((Decimal) 1, withoutCommit * 0.005);
-        Boolean linesHaveCommit = (lineTotal - withCommit).abs() <= Math.max((Decimal) 1, withCommit * 0.01);
-        return figureIsFeesAlone && linesHaveCommit ? withCommit : null;
+    private static Decimal withCommitCounted(Decimal figure, Decimal commitAnnual, Decimal withoutCommit,
+                                             Decimal lineTotal, Boolean linesPriceCredits, Boolean ownPaper) {
+        if (commitAnnual == null || commitAnnual <= 0) return null;
+        Boolean noFees = withoutCommit == null || withoutCommit <= 0;
+        if (figure == null) return (ownPaper && noFees) ? commitAnnual : null;
+        if (linesPriceCredits == true && lineTotal != null && near(lineTotal, figure, 0.01)) return null;
+        if (!noFees) return near(figure, withoutCommit, 0.005) ? figure + commitAnnual : null;
+        return (ownPaper && figure < commitAnnual - 1) ? figure + commitAnnual : null;
+    }
+
+    private static Boolean near(Decimal a, Decimal b, Decimal share) {
+        return (a - b).abs() <= Math.max((Decimal) 1, b.abs() * share);
     }
 
     // Exact annualisation (value x 12 / months, rounded once) rather than

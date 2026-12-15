@@ -332,6 +332,12 @@ public with sharing class OrderFormValidator {
         if (stated == null || (row.Value_Basis__c != null && row.Value_Basis__c != 'Annual')) return out;
         Decimal others = nz(OrderFormLines.annualFor(lines, OrderFormLines.OTHER_RECURRING));
         Decimal parts = row.License_Fees__c + row.Credit_Commit_Fee__c + nz(row.Platform_Connection_Fee__c) + others;
+        // Oppenheimer: the stated fees left the commitment out and the extractor added it
+        // (credit commitments are always ARR) - the ARR is the parts, so nothing is misread.
+        Decimal arr = row.Annual_Recurring_Revenue__c;
+        if ((parts - row.Credit_Commit_Fee__c - stated).abs() <= 1 && arr != null && (arr - parts).abs() <= 1) {
+            return out;
+        }
         if ((parts - stated).abs() > 1) {
             out.add(failure(S_CALCULATION, 'Credit_Commit_Fee', null, 'Licence ' + fmt(row.License_Fees__c) + ' + credit commitment '
                 + fmt(row.Credit_Commit_Fee__c) + ' + hosting ' + fmt(nz(row.Platform_Connection_Fee__c))

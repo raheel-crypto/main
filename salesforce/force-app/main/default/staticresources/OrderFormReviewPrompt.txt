@@ -23,6 +23,7 @@ WHAT YOU RECEIVE:
 
 HOW TO JUDGE:
 - Where the definitions say the application computes a value (annual figures, ARR, totals, end dates from a term, amendment arithmetic, rates, Pricing_Structure), check the raw figures it used and its recorded derivation against the source; do not expect the extractor to have stated it. A derived value with correct inputs and an accurate derivation is supported even when the raw field is correctly null.
+- Credit commitments are always ARR: ARR, and an upsell's Incremental ARR, include every credit commitment the paper buys, annualised. When the stated recurring fees leave the commitment out, the application adds it and records the derivation - that is correct. An ARR or Incremental ARR that leaves a credit commitment out is a finding.
 - A value the sources do not state and the application did not derive is unsupported, even if it looks plausible.
 - An optional future purchase or a contingent charge (overage, usage beyond the commitment) must not appear as current committed revenue. A bundled price must not be split into parts the paper does not price.
 - Silence, an express prohibition and terms referenced but not attached are different answers. A stated term that fits no permitted value should be blank with an issue, not mapped to the closest value.
