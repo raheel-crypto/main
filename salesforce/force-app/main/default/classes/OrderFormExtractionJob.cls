@@ -2182,6 +2182,24 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             }
         }
 
+        // A multi-year deal's ARR is its terminal ARR: the recurring fees in force in its last
+        // phase (Raheel, 15 Dec 2026). TD's CIB order form: year one $1,571,900 platform +
+        // $2,488,800 credits + $100,000 hosting = $4,160,700; from December 30, 2027 $1,634,776 +
+        // $2,928,000 + hosting = $4,662,776. Year one plus each step-up the paper's phases
+        // (Ramp_Schedule) state; fees that do not change (hosting) carry through.
+        String terminalNote = null;
+        if (totalAnnual != null && isMultiYear(row)) {
+            List<String> steps = new List<String>();
+            Decimal stepUp = rampStepUp(row.Ramp_Schedule__c, row.Contract_Start_Date__c,
+                annualiseFee(row.License_Fees__c, basis, months), commitAnnual, steps);
+            if (stepUp != null) {
+                Decimal yearOne = totalAnnual;
+                totalAnnual = totalAnnual + stepUp;
+                terminalNote = 'Terminal ARR (a multi-year deal: the fees in force in its last phase): year one '
+                    + yearOne + ' + ' + String.join(steps, ' + ') + ' = ' + totalAnnual + ' per year.';
+            }
+        }
+
         Contract gov = isAmend ? loadGoverningContract(parentOpp) : null;
 
         if (!isAmend && row.Type__c == 'Pilot' && totalAnnual != null && (months == null || months < 12)) {
@@ -2206,6 +2224,10 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             if (totalAnnual != null && commitNote != null && !commitInIncrement) {
                 d.mark('Annual_Recurring_Revenue', commitNote);
             }
+            if (totalAnnual != null && terminalNote != null) {
+                d.mark('Annual_Recurring_Revenue',
+                    (commitNote != null && !commitInIncrement ? commitNote + ' ' : '') + terminalNote);
+            }
             computeIncrementalARR(row, parentOpp, d);
         } else {
             Baseline base = resolveAmendmentBaseline(row, parentOpp, gov, totalAnnual,
@@ -2226,7 +2248,8 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                 inc = totalAnnual;
                 d.mark('Incremental_ARR', 'Paper total ' + totalAnnual + ' is below ' + baseSrc + ' ' + baseArr
                     + '; an upsell cannot reduce ARR, so it is read as the increment.'
-                    + (commitNote == null || commitInIncrement ? '' : ' ' + commitNote));
+                    + (commitNote == null || commitInIncrement ? '' : ' ' + commitNote)
+                    + (terminalNote == null ? '' : ' ' + terminalNote));
                 totalAnnual = null;
             }
             if (totalAnnual != null) {
@@ -2237,6 +2260,9 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                         + termNote + ' = ' + totalAnnual + ' per year.');
                 }
                 if (commitNote != null && !commitInIncrement) d.mark('Resulting_ARR', commitNote);
+                if (terminalNote != null) {
+                    d.mark('Resulting_ARR', (commitNote != null && !commitInIncrement ? commitNote + ' ' : '') + terminalNote);
+                }
                 if (inc == null && baseArr != null) {
                     inc = totalAnnual - baseArr;
                     row.Base_ARR__c = baseArr;
@@ -2480,6 +2506,80 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             return (months == null || months <= 0) ? null : Decimal.valueOf(12).divide(months, 10, RoundingMode.HALF_UP);
         }
         return null;
+    }
+
+    // A term over 12 months (stated, or from the dates).
+    @TestVisible
+    private static Boolean isMultiYear(Order_Form_Extraction__c row) {
+        if (row.Contract_Length_Months__c != null) return row.Contract_Length_Months__c > 12;
+        if (row.Contract_Start_Date__c != null && row.Contract_End_Date__c != null) {
+            return row.Contract_Start_Date__c.daysBetween(row.Contract_End_Date__c) > 366;
+        }
+        return false;
+    }
+
+    /**
+     * The change from year one to the last phase the paper states (Ramp_Schedule), a
+     * year: the platform fee and the credit commitment, each where both ends are known.
+     * Year one is the phase in force at the start (within a month of it), else the
+     * licence fee / commitment given. Null when the fees do not change. Adds one line per
+     * change to how.
+     */
+    @TestVisible
+    private static Decimal rampStepUp(String rampJson, Date start, Decimal yearOnePlatform, Decimal yearOneCredit,
+                                      List<String> how) {
+        if (String.isBlank(rampJson)) return null;
+        List<Object> raw;
+        try {
+            raw = (List<Object>) JSON.deserializeUntyped(rampJson);
+        } catch (Exception e) {
+            return null;
+        }
+        if (raw == null || raw.size() < 2) return null;
+        // Date order (YYYY-MM-DD sorts as text).
+        List<String> keys = new List<String>();
+        Map<String, Map<String, Object>> byKey = new Map<String, Map<String, Object>>();
+        Integer n = 0;
+        for (Object o : raw) {
+            if (!(o instanceof Map<String, Object>)) continue;
+            Map<String, Object> step = (Map<String, Object>) o;
+            String k = String.valueOf(step.get('effective_date')) + '#' + String.valueOf(n++).leftPad(3, '0');
+            keys.add(k);
+            byKey.put(k, step);
+        }
+        keys.sort();
+        Date opening = start;
+        if (opening == null && !keys.isEmpty()) opening = parseDate((String) byKey.get(keys[0]).get('effective_date'));
+        Decimal startPlatform = yearOnePlatform;
+        Decimal startCredit = yearOneCredit;
+        Decimal endPlatform;
+        Decimal endCredit;
+        String endPlatformFrom;
+        String endCreditFrom;
+        for (String k : keys) {
+            Map<String, Object> step = byKey.get(k);
+            String effective = (String) step.get('effective_date');
+            Date d = parseDate(effective);
+            Decimal platform = toDecimal(step.get('platform_fee_annual'));
+            Decimal credit = toDecimal(step.get('credit_commit_annual'));
+            if (d == null || opening == null || d <= opening.addDays(31)) {
+                if (platform != null) startPlatform = platform;
+                if (credit != null) startCredit = credit;
+            } else {
+                if (platform != null) { endPlatform = platform; endPlatformFrom = effective; }
+                if (credit != null) { endCredit = credit; endCreditFrom = effective; }
+            }
+        }
+        Decimal up = 0;
+        if (endPlatform != null && startPlatform != null && endPlatform != startPlatform) {
+            up += endPlatform - startPlatform;
+            how.add('platform fee ' + startPlatform + ' -> ' + endPlatform + ' from ' + endPlatformFrom);
+        }
+        if (endCredit != null && startCredit != null && endCredit != startCredit) {
+            up += endCredit - startCredit;
+            how.add('credit commitment ' + startCredit + ' -> ' + endCredit + ' from ' + endCreditFrom);
+        }
+        return up == 0 ? null : up;
     }
 
     // A year's recurring figure with the credit commitment counted (credit commitments are

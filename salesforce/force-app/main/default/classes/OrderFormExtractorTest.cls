@@ -1069,6 +1069,103 @@ private class OrderFormExtractorTest {
         System.assertEquals(null, OrderFormExtractionJob.structuredOverride, 'the switch is put back');
     }
 
+    // ===== Multi-year: terminal ARR (TD's CIB expansion, OFE-05306) =====
+
+    private static List<Object> tdRamp() {
+        return new List<Object>{
+            new Map<String, Object>{ 'effective_date' => '2027-12-30', 'seats' => 1429,
+                'platform_fee_annual' => 1634776, 'credit_commit_annual' => 2928000 },
+            new Map<String, Object>{ 'effective_date' => '2026-12-30', 'seats' => 1365,
+                'platform_fee_annual' => 1571900, 'credit_commit_annual' => 2488800 },
+            new Map<String, Object>{ 'effective_date' => '2027-04-01', 'seats' => 1429,
+                'platform_fee_annual' => null, 'credit_commit_annual' => null }
+        };
+    }
+
+    private static Map<String, Object> tdPaper() {
+        return new Map<String, Object>{
+            'Type' => 'New Business', 'Contract_Start_Date' => '2026-12-30', 'Contract_End_Date' => '2028-12-29',
+            'Contract_Length_Months' => 24, 'Value_Basis' => 'Annual', 'Seat_Licenses' => 1429,
+            'License_Fees' => 1571900, 'Credit_Commit_Fee' => 2488800, 'Recurring_Fees_Stated' => 4160700,
+            'Total_Contract_Value' => 8670576, 'Ramp_Schedule' => tdRamp()
+        };
+    }
+
+    @isTest
+    static void rampStepUp_yearOneToTheLastPhase() {
+        List<String> how = new List<String>();
+        Decimal up = OrderFormExtractionJob.rampStepUp(JSON.serialize(tdRamp()), Date.newInstance(2026, 12, 30),
+            1571900, 2488800, how);
+        System.assertEquals(502076, up, '(1,634,776 - 1,571,900) + (2,928,000 - 2,488,800)');
+        System.assertEquals(2, how.size(), how);
+
+        // Year one not among the phases: the licence fee given is year one.
+        List<Object> laterOnly = new List<Object>{
+            new Map<String, Object>{ 'effective_date' => '2026-12-30', 'seats' => 1365 },
+            new Map<String, Object>{ 'effective_date' => '2027-12-30', 'platform_fee_annual' => 1634776 }
+        };
+        System.assertEquals(62876, OrderFormExtractionJob.rampStepUp(JSON.serialize(laterOnly),
+            Date.newInstance(2026, 12, 30), 1571900, null, new List<String>()));
+        // Seats only, or fees that do not change: nothing.
+        List<Object> flat = new List<Object>{
+            new Map<String, Object>{ 'effective_date' => '2026-01-01', 'platform_fee_annual' => 100000 },
+            new Map<String, Object>{ 'effective_date' => '2027-01-01', 'platform_fee_annual' => 100000 }
+        };
+        System.assertEquals(null, OrderFormExtractionJob.rampStepUp(JSON.serialize(flat), Date.newInstance(2026, 1, 1),
+            100000, null, new List<String>()));
+        System.assertEquals(null, OrderFormExtractionJob.rampStepUp(null, null, 1, 1, new List<String>()));
+
+        System.assert(OrderFormExtractionJob.isMultiYear(new Order_Form_Extraction__c(Contract_Length_Months__c = 24)));
+        System.assert(!OrderFormExtractionJob.isMultiYear(new Order_Form_Extraction__c(Contract_Length_Months__c = 12)));
+        System.assert(OrderFormExtractionJob.isMultiYear(new Order_Form_Extraction__c(
+            Contract_Start_Date__c = Date.newInstance(2026, 1, 1), Contract_End_Date__c = Date.newInstance(2027, 12, 31))));
+    }
+
+    @isTest
+    static void extractionJob_multiYearArrIsTerminal() {
+        Opportunity opp = new Opportunity(Name = 'Two-year ramp', StageName = 'Closed Won', CloseDate = Date.today(),
+            Type = 'New Business');
+        insertOppSafely(opp);
+        attachSignedFile(opp.Id, 'signed__Order_Form');
+        MockAnthropic mock = new MockAnthropic();
+        mock.responseBody = makeAnthropicResponse(tdPaper());
+        OrderFormExtractor.Request req = new OrderFormExtractor.Request();
+        req.opportunityId = opp.Id;
+        Test.setMock(HttpCalloutMock.class, mock);
+        Test.startTest();
+        OrderFormExtractor.run(new List<OrderFormExtractor.Request>{ req });
+        Test.stopTest();
+        Order_Form_Extraction__c row = [SELECT Annual_Recurring_Revenue__c, Incremental_ARR__c, Extract_Evidence__c
+                                        FROM Order_Form_Extraction__c WHERE Opportunity__c = :opp.Id LIMIT 1];
+        System.assertEquals(4662776, row.Annual_Recurring_Revenue__c, 'the fees in force in the last phase, not year one');
+        System.assertEquals(4662776, row.Incremental_ARR__c);
+        System.assert(row.Extract_Evidence__c.contains('Terminal ARR'), row.Extract_Evidence__c);
+    }
+
+    @isTest
+    static void arrRederive_fromTheStoredReply() {
+        Opportunity opp = new Opportunity(Name = 'Old two-year read', StageName = 'Closed Won', CloseDate = Date.today(),
+            Type = 'New Business');
+        insertOppSafely(opp);
+        Order_Form_Extraction__c old = new Order_Form_Extraction__c(Opportunity__c = opp.Id, Is_Current__c = true,
+            Extraction_Status__c = 'Success', Extracted_At__c = System.now(), Contract_Length_Months__c = 24,
+            Annual_Recurring_Revenue__c = 4160700, Incremental_ARR__c = 4160700,
+            Raw_Response__c = makeAnthropicResponse(tdPaper()));
+        insert old;
+        Test.startTest();
+        Database.executeBatch(new OrderFormArrRederiveBatch(true), 5);
+        Test.stopTest();
+        Order_Form_Extraction__c after = [SELECT Annual_Recurring_Revenue__c, Incremental_ARR__c, Extract_Evidence__c
+                                          FROM Order_Form_Extraction__c WHERE Id = :old.Id];
+        System.assertEquals(4662776, after.Annual_Recurring_Revenue__c);
+        System.assertEquals(4662776, after.Incremental_ARR__c);
+        System.assert(after.Extract_Evidence__c.contains('Terminal ARR'), after.Extract_Evidence__c);
+        ContentVersion report = [SELECT Title, VersionData FROM ContentVersion
+                                 WHERE Title LIKE 'ARR re-derivation report%' LIMIT 1];
+        System.assert(report.Title.contains('(written)'), report.Title);
+        System.assert(report.VersionData.toString().contains('Annual_Recurring_Revenue,4160700'), report.VersionData.toString());
+    }
+
     @isTest
     static void extractionJob_computesIncrementalARRForUpsell() {
         // Base Opp has a prior Success extraction with ARR=$118k.
