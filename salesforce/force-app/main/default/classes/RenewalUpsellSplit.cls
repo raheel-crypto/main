@@ -14,14 +14,66 @@
  * An upsell that states its own increment keeps it. Nothing changes when the
  * renewal paper comes to no more than the renewal booked (separate papers).
  * Every change is marked derived in the evidence, and re-running is idempotent.
+ *
+ * OrderFormExtractionJob reads WINDOW_DAYS (an upsell sold with a renewal is not an
+ * order form of its own), and OrderFormArrRederiveBatch setBySplit / joinTags.
  */
 public with sharing class RenewalUpsellSplit {
 
-    @TestVisible private static final Integer WINDOW_DAYS = 14;
-    @TestVisible private static final String MARK = 'Incremental_ARR(renewal+upsell)';
+    public static final Integer WINDOW_DAYS = 14;
+    public static final String MARK = 'Incremental_ARR(renewal+upsell)';
+    // Only the split writes a tag that starts like this (the extractor's own are
+    // "Incremental_ARR", and "Incremental_ARR(rounded)" / "(clamped)" / "(truncated)").
+    // Boxwood (OFE-04337): a tag list cut at the field's 255 characters left the mark as
+    // "Incremental_ARR(renewal+", and the increment was no longer known to be the split's.
+    private static final String MARK_STEM = 'Incremental_ARR(re';
+    private static final Integer TAGS_MAX = 255;   // Derived_Fields__c
 
     // What each planned change does, by extraction Id (for dry runs).
     public static Map<Id, String> notes = new Map<Id, String>();
+
+    /** Figures about to be written to an extraction: null = as saved. For planning a dry run. */
+    public class Unsaved {
+        public Decimal arr;
+        public Decimal baseArr;
+        public Decimal incrementalArr;
+        public Unsaved(Decimal arr, Decimal baseArr, Decimal incrementalArr) {
+            this.arr = arr;
+            this.baseArr = baseArr;
+            this.incrementalArr = incrementalArr;
+        }
+    }
+
+    /** Did the split set this row's increment? True for a mark that was cut short, too. */
+    public static Boolean setBySplit(String derivedFields) {
+        return derivedFields != null && derivedFields.contains(MARK_STEM);
+    }
+
+    /**
+     * Derived_Fields__c from these tag lists: each tag once, whole tags only within the
+     * field's length, and the split's mark first when any list carries it - so it is
+     * never the tag that is cut.
+     */
+    public static String joinTags(List<String> tagLists) {
+        Boolean bySplit = false;
+        Set<String> seen = new Set<String>();
+        List<String> tags = new List<String>();
+        for (String tagList : tagLists) {
+            if (String.isBlank(tagList)) continue;
+            for (String raw : tagList.split(';')) {
+                String tag = raw.trim();
+                if (tag == '') continue;
+                if (tag.startsWith(MARK_STEM)) bySplit = true;
+                else if (seen.add(tag)) tags.add(tag);
+            }
+        }
+        String joined = bySplit ? MARK : '';
+        for (String whole : tags) {
+            if (joined.length() + whole.length() + 1 > TAGS_MAX) continue;
+            joined += (joined == '' ? '' : ';') + whole;
+        }
+        return joined == '' ? null : joined;
+    }
 
     /** Plan and save the split for the pairs on these opportunities' accounts. */
     public static void applyForOpportunities(Set<Id> oppIds) {
@@ -30,16 +82,32 @@ public with sharing class RenewalUpsellSplit {
     }
 
     public static List<Order_Form_Extraction__c> planForOpportunities(Set<Id> oppIds) {
+        return planForOpportunities(oppIds, null);
+    }
+
+    /**
+     * The plan with unsaved figures laid over the saved rows: what the split would do
+     * once they are written (a dry run of OrderFormArrRederiveBatch). pending is by
+     * extraction Id; its figures replace the saved ones where set.
+     */
+    public static List<Order_Form_Extraction__c> planForOpportunities(Set<Id> oppIds, Map<Id, Unsaved> pending) {
         Set<Id> accounts = new Set<Id>();
-        if (oppIds == null || oppIds.isEmpty()) return new List<Order_Form_Extraction__c>();
+        if (oppIds == null || oppIds.isEmpty()) {
+            notes.clear();
+            return new List<Order_Form_Extraction__c>();
+        }
         for (Opportunity o : [SELECT AccountId FROM Opportunity WHERE Id IN :oppIds AND AccountId != null]) {
             accounts.add(o.AccountId);
         }
-        return planForAccounts(accounts);
+        return planForAccounts(accounts, pending);
     }
 
     /** The changes for every renewal + upsell pair on these accounts, unsaved. */
     public static List<Order_Form_Extraction__c> planForAccounts(Set<Id> accountIds) {
+        return planForAccounts(accountIds, null);
+    }
+
+    public static List<Order_Form_Extraction__c> planForAccounts(Set<Id> accountIds, Map<Id, Unsaved> pending) {
         notes.clear();
         List<Order_Form_Extraction__c> out = new List<Order_Form_Extraction__c>();
         if (accountIds == null || accountIds.isEmpty()) return out;
@@ -55,6 +123,12 @@ public with sharing class RenewalUpsellSplit {
             WHERE Is_Current__c = true AND Opportunity__r.AccountId IN :accountIds
               AND Opportunity__r.Type IN ('Renewal', 'Upsell') AND Opportunity__r.CloseDate != null
         ]) {
+            Unsaved figures = pending == null ? null : pending.get(r.Id);
+            if (figures != null) {
+                if (figures.arr != null) r.Annual_Recurring_Revenue__c = figures.arr;
+                if (figures.baseArr != null) r.Base_ARR__c = figures.baseArr;
+                if (figures.incrementalArr != null) r.Incremental_ARR__c = figures.incrementalArr;
+            }
             Map<Id, List<Order_Form_Extraction__c>> bucket =
                 r.Opportunity__r.Type == 'Renewal' ? renewalsByAccount : upsellsByAccount;
             if (!bucket.containsKey(r.Opportunity__r.AccountId)) {
@@ -95,7 +169,7 @@ public with sharing class RenewalUpsellSplit {
                 List<Order_Form_Extraction__c> open = new List<Order_Form_Extraction__c>();
                 Decimal stated = 0;
                 for (Order_Form_Extraction__c up : companions) {
-                    Boolean ours = up.Derived_Fields__c != null && up.Derived_Fields__c.contains(MARK);
+                    Boolean ours = setBySplit(up.Derived_Fields__c);
                     Boolean defaulted = up.Extract_Evidence__c != null
                         && up.Extract_Evidence__c.contains(OrderFormExtractionJob.OWN_ORDER_FORM);
                     if (ours || defaulted || up.Incremental_ARR__c == null || up.Incremental_ARR__c == 0) open.add(up);
@@ -118,10 +192,7 @@ public with sharing class RenewalUpsellSplit {
 
     private static Order_Form_Extraction__c marked(Order_Form_Extraction__c src, Decimal inc, String note) {
         Order_Form_Extraction__c c = new Order_Form_Extraction__c(Id = src.Id, Incremental_ARR__c = inc);
-        List<String> fields = String.isBlank(src.Derived_Fields__c)
-            ? new List<String>() : src.Derived_Fields__c.split(';');
-        if (!fields.contains(MARK)) fields.add(MARK);
-        c.Derived_Fields__c = String.join(fields, ';').left(255);
+        c.Derived_Fields__c = joinTags(new List<String>{ MARK, src.Derived_Fields__c });
         try {
             Map<String, Object> ev = String.isBlank(src.Extract_Evidence__c)
                 ? new Map<String, Object>()

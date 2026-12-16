@@ -1591,6 +1591,252 @@ private class OrderFormExtractorTest {
         System.assert(report.contains('Platform_Connection_Fee,,100000'), report);
     }
 
+    // ===== What the 16 Dec dry run got wrong: Gilder Gagnon, William Blair, Boxwood, Raymond James =====
+
+    // William Blair's paper (OFE-05317): $3.53M a year at 900 users.
+    private static Map<String, Object> williamBlairPaper() {
+        return new Map<String, Object>{
+            'Type' => 'Renewal', 'Value_Basis' => 'Annual', 'Contract_Length_Months' => 12, 'Seat_Licenses' => 900,
+            'License_Fees' => 500000, 'Credit_Commit_Fee' => 3030000, 'Platform_Connection_Fee' => 0,
+            'Recurring_Fees_Stated' => 3530000, 'Total_Contract_Value' => 3530000 };
+    }
+
+    private static Map<String, Object> computedNote(String text) {
+        return new Map<String, Object>{ 'clause' => 'Computed by extractor', 'derived' => text };
+    }
+
+    @isTest
+    static void extractionJob_upsellSoldWithARenewalIsNotAnOrderFormOfItsOwn() {
+        // Gilder Gagnon (OFE-05213): the renewal (21,000, 7 seats) and its "Renewal Upsell"
+        // (9,000, 3 seats) closed the same day on one paper of 30,000 and 10 seats. The
+        // paper reads as New Business and the upsell has no base opportunity or contract -
+        // but its 30,000 is not all the increase, nor its 10 seats all added.
+        Account a = new Account(Name = 'Renewal And Upsell Co');
+        insert a;
+        pairOpp(a.Id, 'Renewal', 0, 21000);
+        Opportunity up = new Opportunity(Name = 'Renewal Upsell - 3 Licenses', StageName = '5 - Contracting',
+            CloseDate = Date.today(), AccountId = a.Id, Type = 'Upsell');
+        insert up;
+
+        Test.startTest();
+        Opportunity soldWith = OrderFormExtractionJob.renewalSoldWith(OrderFormExtractionJob.loadParentOpp(up.Id));
+        Order_Form_Extraction__c row = OrderFormExtractionJob.buildFromResponseBody(up.Id, new List<Id>(),
+            makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'New Business', 'Contract_Length_Months' => 12, 'Value_Basis' => 'Annual', 'Seat_Licenses' => 10,
+                'License_Fees' => 30000, 'Recurring_Fees_Stated' => 30000 }));
+        Test.stopTest();
+
+        System.assertNotEquals(null, soldWith, 'a renewal on the account closing within the split\'s window');
+        System.assertEquals('Upsell', row.Type__c);
+        System.assertEquals('New Business', row.Model_Type__c);
+        System.assertEquals(30000, row.Annual_Recurring_Revenue__c);
+        System.assertEquals(null, row.Incremental_ARR__c, 'left to the renewal + upsell split, not the whole paper');
+        System.assertEquals(null, row.Seats_Added__c, 'the paper\'s 10 seats are not 10 added');
+        System.assertEquals(10, row.Resulting_Seats__c);
+        System.assert(row.Extract_Evidence__c.contains(OrderFormExtractionJob.SOLD_WITH_RENEWAL), row.Extract_Evidence__c);
+        System.assert(!row.Extract_Evidence__c.contains(OrderFormExtractionJob.OWN_ORDER_FORM), row.Extract_Evidence__c);
+        // No account, no close date: nothing to be sold with.
+        System.assertEquals(null, OrderFormExtractionJob.renewalSoldWith(new Opportunity(CloseDate = Date.today())));
+        System.assertEquals(null, OrderFormExtractionJob.renewalSoldWith(null));
+    }
+
+    @isTest
+    static void renewalUpsellSplit_markSurvivesALongTagList() {
+        // Boxwood (OFE-04337): the tag list was cut at 255 characters inside the split's
+        // mark, and the split's increment was then taken for one the paper states.
+        System.assert(RenewalUpsellSplit.setBySplit('Contract_End_Date;Incremental_ARR(renewal+'));
+        System.assert(RenewalUpsellSplit.setBySplit(RenewalUpsellSplit.MARK));
+        System.assert(!RenewalUpsellSplit.setBySplit('Incremental_ARR;Incremental_ARR(rounded)'),
+            'the extractor\'s own tags are not the split\'s');
+        System.assert(!RenewalUpsellSplit.setBySplit(null));
+        System.assertEquals(null, RenewalUpsellSplit.joinTags(new List<String>{ null, ' ' }));
+
+        List<String> eight = new List<String>();
+        List<String> twelve = new List<String>();
+        for (Integer i = 0; i < 12; i++) {
+            if (i < 8) eight.add('Some_Derived_Field_Name_0' + i);
+            twelve.add('Some_Derived_Field_Name_' + (i < 10 ? '0' : '') + i);
+        }
+        // More tags than the field holds: the mark comes first and no tag is cut.
+        String joined = RenewalUpsellSplit.joinTags(new List<String>{
+            String.join(twelve, ';'), 'Some_Derived_Field_Name_00;Incremental_ARR(renewal+' });
+        System.assert(joined.length() <= 255, String.valueOf(joined.length()));
+        System.assert(joined.startsWith(RenewalUpsellSplit.MARK + ';'), joined);
+        List<String> kept = joined.split(';');
+        System.assertEquals(new Set<String>(kept).size(), kept.size(), 'each tag once: ' + joined);
+        for (Integer i = 1; i < kept.size(); i++) {
+            System.assert(twelve.contains(kept[i]), 'a whole tag: ' + kept[i]);
+        }
+
+        // Through the split: an upsell whose mark was cut is still the split's to set.
+        Account a = new Account(Name = 'Pair F');
+        insert a;
+        Opportunity ren = pairOpp(a.Id, 'Renewal', 5, 45000);
+        Opportunity up = pairOpp(a.Id, 'Upsell', 5, 21000);
+        pairRow(ren, 66000, 45000, 0);
+        Order_Form_Extraction__c upRow = insertExtraction(up.Id, new Map<String, Object>{
+            'Type__c' => 'Upsell', 'Is_Current__c' => true, 'Extraction_Status__c' => 'Incomplete',
+            'Annual_Recurring_Revenue__c' => 66000, 'Incremental_ARR__c' => 15000, 'Extract_Evidence__c' => '{}',
+            'Derived_Fields__c' => String.join(eight, ';') + ';Incremental_ARR(renewal+' });
+
+        Test.startTest();
+        RenewalUpsellSplit.applyForOpportunities(new Set<Id>{ ren.Id });
+        Test.stopTest();
+
+        Order_Form_Extraction__c after = [SELECT Incremental_ARR__c, Derived_Fields__c
+                                          FROM Order_Form_Extraction__c WHERE Id = :upRow.Id];
+        System.assertEquals(21000, after.Incremental_ARR__c, 'split again: 66,000 less the 45,000 the renewal booked');
+        System.assert(after.Derived_Fields__c.startsWith(RenewalUpsellSplit.MARK + ';'), after.Derived_Fields__c);
+        System.assert(!after.Derived_Fields__c.contains('Incremental_ARR(renewal+;')
+            && !after.Derived_Fields__c.endsWith('Incremental_ARR(renewal+'), after.Derived_Fields__c);
+        System.assert(after.Derived_Fields__c.contains('Some_Derived_Field_Name_07'), after.Derived_Fields__c);
+    }
+
+    @isTest
+    static void arrRederive_seatsAgainstTheSeatBaseTheRowWasSavedWith() {
+        // William Blair (OFE-05317): saved as 900 seats added to a prior paper's 1,000
+        // (1,900). Today's prior paper says 900 - the renewal sold with it has been read
+        // since - so only the saved seat base shows that the paper restates the contract.
+        Opportunity up = upsellOn('Rederive seat base', 3530000, 900);
+        Order_Form_Extraction__c wb = new Order_Form_Extraction__c(Opportunity__c = up.Id, Is_Current__c = true,
+            Extraction_Status__c = 'Success', Extracted_At__c = System.now(), Type__c = 'Upsell', Model_Type__c = 'Renewal',
+            Annual_Recurring_Revenue__c = 3530000, Resulting_ARR__c = 3530000, Base_ARR__c = 1000000,
+            Incremental_ARR__c = 2530000, Platform_Connection_Fee__c = 0, Seat_Licenses__c = 900, Seats_Added__c = 900,
+            Resulting_Seats__c = 1900, Derived_Fields__c = 'Incremental_ARR;Seats_Added;Resulting_Seats',
+            Extract_Evidence__c = JSON.serialize(new Map<String, Object>{
+                'Resulting_Seats' => computedNote('prior paper (Upsell closed 2026-09-29) seats 1000 + 900 added = 1900.'),
+                'Seats_Added' => computedNote('Paper states 900 seats, below prior paper (Upsell closed 2026-09-29) seats '
+                    + '1000; an upsell cannot reduce seats, so they are the seats added.') }),
+            Raw_Response__c = makeAnthropicResponse(williamBlairPaper()));
+
+        // Raymond James (OFE-04160): saved against the live Contract's seats, which may
+        // already count the deal. Its seats are left alone - never blanked.
+        Account acct = new Account(Name = 'Live Contract Seats Co');
+        insert acct;
+        Contract c = new Contract(AccountId = acct.Id, Status = 'Draft', StartDate = Date.today().addDays(-200),
+            ContractTerm = 12, ARR__c = 1530000, Seat_Licenses__c = 810);
+        insert c;
+        Test.setCreatedDate(c.Id, System.now().addDays(-200));
+        Opportunity rjOpp = new Opportunity(Name = 'Upsell on a live contract', StageName = '5 - Contracting',
+            CloseDate = Date.today(), AccountId = acct.Id, Type = 'Upsell', ContractId = c.Id);
+        insert rjOpp;
+        Order_Form_Extraction__c rj = new Order_Form_Extraction__c(Opportunity__c = rjOpp.Id, Is_Current__c = true,
+            Extraction_Status__c = 'Success', Extracted_At__c = System.now(), Type__c = 'Upsell',
+            Annual_Recurring_Revenue__c = 1530000, Resulting_ARR__c = 1530000, Base_ARR__c = 120000,
+            Incremental_ARR__c = 1410000, Seat_Licenses__c = 750, Seats_Added__c = 750, Resulting_Seats__c = 1560,
+            Extract_Evidence__c = JSON.serialize(new Map<String, Object>{
+                'Resulting_Seats' => computedNote('governing Contract 00000747 Seat_Licenses__c 810 + 750 added = 1560.') }),
+            Raw_Response__c = makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'Upsell', 'Value_Basis' => 'Annual', 'Contract_Length_Months' => 12, 'Seat_Licenses' => 750,
+                'License_Fees' => 1530000, 'Recurring_Fees_Stated' => 1530000 }));
+        insert new List<Order_Form_Extraction__c>{ wb, rj };
+
+        System.assertEquals(1000, OrderFormArrRederiveBatch.savedSeatBase(wb), '1,900 less the 900 added');
+        System.assertEquals(null, OrderFormArrRederiveBatch.savedSeatBase(rj), 'the live Contract\'s seats are not pinned');
+
+        Test.startTest();
+        Database.executeBatch(new OrderFormArrRederiveBatch(true), 10);
+        Test.stopTest();
+
+        Order_Form_Extraction__c after = [SELECT Annual_Recurring_Revenue__c, Base_ARR__c, Incremental_ARR__c,
+                                                 Seats_Added__c, Resulting_Seats__c, Extract_Evidence__c
+                                          FROM Order_Form_Extraction__c WHERE Id = :wb.Id];
+        System.assertEquals(0, after.Seats_Added__c, 'the paper restates the contract: none are added on top');
+        System.assertEquals(900, after.Resulting_Seats__c, 'not 1,000 + 900');
+        System.assertEquals(3530000, after.Annual_Recurring_Revenue__c);
+        System.assertEquals(1000000, after.Base_ARR__c);
+        System.assertEquals(2530000, after.Incremental_ARR__c);
+        System.assert(after.Extract_Evidence__c.contains(OrderFormExtractionJob.RESTATES_SEATS), after.Extract_Evidence__c);
+        System.assert(!after.Extract_Evidence__c.contains('added = 1900'), 'the old seat note goes with the old seats');
+        System.assertEquals(null, OrderFormArrRederiveBatch.savedSeatBase(after),
+            'a row already restated has no seat base to recover');
+
+        Order_Form_Extraction__c rjAfter = [SELECT Seats_Added__c, Resulting_Seats__c, Annual_Recurring_Revenue__c,
+                                                   Incremental_ARR__c
+                                            FROM Order_Form_Extraction__c WHERE Id = :rj.Id];
+        System.assertEquals(750, rjAfter.Seats_Added__c, 'a saved seat number is never blanked');
+        System.assertEquals(1560, rjAfter.Resulting_Seats__c);
+        System.assertEquals(1530000, rjAfter.Annual_Recurring_Revenue__c);
+        System.assertEquals(1410000, rjAfter.Incremental_ARR__c);
+
+        String report = [SELECT VersionData FROM ContentVersion WHERE Title LIKE 'ARR re-derivation report%' LIMIT 1]
+            .VersionData.toString();
+        System.assert(report.contains('Seats_Added,900,0'), report);
+        System.assert(report.contains('Resulting_Seats,1900,900'), report);
+        System.assert(!report.contains('(blank'), report);
+    }
+
+    // Harbor View: a two-year renewal saved at year one's 81,000 whose terminal ARR is
+    // 89,000. It booked 55,000, and the growth counts on the upsell sold with it - an
+    // increment the renewal + upsell split set (26,000 of the 81,000).
+    private static List<Order_Form_Extraction__c> rederivePair() {
+        Account a = new Account(Name = 'Rederive Pair Co');
+        insert a;
+        Opportunity ren = pairOpp(a.Id, 'Renewal', 5, 55000);
+        Opportunity up = pairOpp(a.Id, 'Upsell', 5, 26000);
+        Order_Form_Extraction__c renRow = new Order_Form_Extraction__c(Opportunity__c = ren.Id, Is_Current__c = true,
+            Extraction_Status__c = 'Success', Extracted_At__c = System.now(), Type__c = 'Renewal',
+            Contract_Length_Months__c = 24, Annual_Recurring_Revenue__c = 81000, Base_ARR__c = 55000,
+            Incremental_ARR__c = 0, Derived_Fields__c = 'Incremental_ARR;' + RenewalUpsellSplit.MARK,
+            Raw_Response__c = makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'Renewal', 'Contract_Start_Date' => '2026-01-01', 'Contract_End_Date' => '2027-12-31',
+                'Contract_Length_Months' => 24, 'Value_Basis' => 'Annual', 'License_Fees' => 81000,
+                'Recurring_Fees_Stated' => 81000,
+                'Ramp_Schedule' => new List<Object>{
+                    new Map<String, Object>{ 'effective_date' => '2026-01-01', 'seats' => 9, 'platform_fee_annual' => 81000 },
+                    new Map<String, Object>{ 'effective_date' => '2027-01-01', 'seats' => 9, 'platform_fee_annual' => 89000 } } }));
+        // An amendment row: not a candidate for re-derivation itself.
+        Order_Form_Extraction__c upRow = new Order_Form_Extraction__c(Opportunity__c = up.Id, Is_Current__c = true,
+            Extraction_Status__c = 'Success', Extracted_At__c = System.now(), Type__c = 'Upsell', Is_Amendment__c = true,
+            Annual_Recurring_Revenue__c = 81000, Incremental_ARR__c = 26000, Extract_Evidence__c = '{}',
+            Derived_Fields__c = 'Incremental_ARR;' + RenewalUpsellSplit.MARK);
+        insert new List<Order_Form_Extraction__c>{ renRow, upRow };
+        return new List<Order_Form_Extraction__c>{ renRow, upRow };
+    }
+
+    @isTest
+    static void arrRederive_dryRunListsWhatTheSplitWouldMove() {
+        List<Order_Form_Extraction__c> pair = rederivePair();
+        Test.startTest();
+        Database.executeBatch(new OrderFormArrRederiveBatch(false), 10);
+        Test.stopTest();
+
+        System.assertEquals(81000, [SELECT Annual_Recurring_Revenue__c FROM Order_Form_Extraction__c
+                                    WHERE Id = :pair[0].Id].Annual_Recurring_Revenue__c, 'a dry run writes nothing');
+        System.assertEquals(26000, [SELECT Incremental_ARR__c FROM Order_Form_Extraction__c
+                                    WHERE Id = :pair[1].Id].Incremental_ARR__c, 'a dry run writes nothing');
+        ContentVersion cv = [SELECT Title, VersionData FROM ContentVersion
+                             WHERE Title LIKE 'ARR re-derivation report%' LIMIT 1];
+        String report = cv.VersionData.toString();
+        System.assert(cv.Title.contains('(dry run)'), cv.Title);
+        System.assert(report.contains('Annual_Recurring_Revenue,81000'), report);
+        // The upsell's increment follows the renewal's new total: 89,000 less the 55,000 booked.
+        System.assert(report.contains(OrderFormArrRederiveBatch.SPLIT_FIELD + ',26000'), report);
+        System.assert(report.contains('34000'), report);
+        System.assert(report.contains('would move 1 increment(s)'), report);
+    }
+
+    @isTest
+    static void arrRederive_writeSplitsThePairAgainAndListsIt() {
+        List<Order_Form_Extraction__c> pair = rederivePair();
+        Test.startTest();
+        Database.executeBatch(new OrderFormArrRederiveBatch(true), 10);
+        Test.stopTest();
+
+        Order_Form_Extraction__c renAfter = [SELECT Annual_Recurring_Revenue__c, Incremental_ARR__c
+                                             FROM Order_Form_Extraction__c WHERE Id = :pair[0].Id];
+        System.assertEquals(89000, renAfter.Annual_Recurring_Revenue__c, 'the terminal run rate');
+        System.assertEquals(0, renAfter.Incremental_ARR__c, 'the renewal booked flat: 55,000 less its base of 55,000');
+        Order_Form_Extraction__c upAfter = [SELECT Incremental_ARR__c, Derived_Fields__c
+                                            FROM Order_Form_Extraction__c WHERE Id = :pair[1].Id];
+        System.assertEquals(34000, upAfter.Incremental_ARR__c, '89,000 less the 55,000 the renewal booked');
+        System.assert(RenewalUpsellSplit.setBySplit(upAfter.Derived_Fields__c), upAfter.Derived_Fields__c);
+        String report = [SELECT VersionData FROM ContentVersion WHERE Title LIKE 'ARR re-derivation report%' LIMIT 1]
+            .VersionData.toString();
+        System.assert(report.contains(OrderFormArrRederiveBatch.SPLIT_FIELD + ',26000'), report);
+        System.assert(report.contains('moved 1 increment(s)'), report);
+    }
+
     @isTest
     static void extractionJob_computesIncrementalARRForUpsell() {
         // Base Opp has a prior Success extraction with ARR=$118k.

@@ -5,19 +5,23 @@
 // The rules: credit commitments are always ARR; a multi-year deal's ARR is its
 // terminal ARR (the run rate of its last phase); a hosting fee the stated fees
 // include is filled in; an Upsell on an order form of its own, with no prior
-// position, counts in full as its increase; a paper that restates its contract
-// states the contract's seats, not seats added on top.
+// position, counts in full as its increase (not one sold with a renewal - the
+// renewal + upsell split sets that); a paper that restates its contract states
+// the contract's seats, not seats added on top.
 // Extractions made before those rules keep the old figures until they are
 // re-read. This applies the rules from each deal's STORED reply instead (no API
 // call, no cost) and, with WRITE, copies the changes back with their notes.
 //
 // It changes only what the rules change - not what the org has done since:
-//   - the prior ARR is the one each extraction was saved against;
-//   - increments set by the renewal + upsell split are left to the split, which
-//     runs again after a WRITE;
+//   - the prior ARR is the one each extraction was saved against, and so is the
+//     seat count of a prior paper;
+//   - increments set by the renewal + upsell split are left to the split. It runs
+//     again for the changed deals at the end, and each increment it moves is
+//     listed as "Incremental_ARR (renewal + upsell split)" - planned on a
+//     DRY_RUN, saved on a WRITE;
 //   - a deal saved with no prior ARR, for which one is findable today, is listed
 //     "re-extract to apply" and not written;
-//   - a saved number is never blanked;
+//   - a saved number, money or seats, is never blanked;
 //   - a person's accepted correction (Human Overrides) still wins.
 // Candidates: current extractions with a term over 12 months, a credit
 // commitment, or an Upsell on an order form of its own.

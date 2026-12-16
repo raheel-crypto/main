@@ -8,16 +8,23 @@
  * It changes only what the rules change, not what the org has done since:
  *  - the prior ARR is pinned to the one the extraction was saved against
  *    (Base_ARR__c), so an increment moves only when the paper's own ARR does;
- *  - an increment set by the renewal + upsell split is left to the split, which is
- *    run again after a write;
+ *  - the seat base is pinned too, where the saved notes say it came from a prior
+ *    paper (William Blair: 1,000 seats when it was read; the renewal sold with it
+ *    has since been read at 900);
+ *  - an increment set by the renewal + upsell split is left to the split;
  *  - a row saved with no prior ARR, for which one is findable today, is listed for
  *    a re-extract and not written;
- *  - a saved number is never blanked.
+ *  - a saved number - money or seats - is never blanked.
  * Compared: ARR, Incremental ARR, Resulting ARR, Base ARR; the Type (when the
  * opportunity's has changed since); a hosting fee the stated fees include; the
- * seats of a paper that restates its contract or is an order form of its own; and
- * the lines check. Candidates: current, readable extractions with a term over 12
- * months, a credit commitment, or an Upsell on an order form of its own.
+ * seats of a paper that restates its contract against a prior paper's, or is an
+ * order form of its own; and the lines check. Candidates: current, readable
+ * extractions with a term over 12 months, a credit commitment, or an Upsell on an
+ * order form of its own.
+ *
+ * When every row is done the renewal + upsell split is run again for the changed
+ * deals' accounts (their paper totals moved) and each increment it moves is listed
+ * too: saved on a write, planned over the unsaved figures on a dry run.
  * Writes a CSV report to Files (title starting REPORT_TITLE); started and read by
  * scripts/apex/rederiveArr.apex.
  */
@@ -30,9 +37,9 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
     private static final List<String> SEAT_FIELDS = new List<String>{ 'Seats_Added__c', 'Resulting_Seats__c' };
     private static final Set<String> READABLE = new Set<String>{ 'Success', 'Incomplete' };
     private static final Set<String> AMEND_TYPES = new Set<String>{ 'Upsell', 'Downsell', 'Contract Restructure' };
-    // RenewalUpsellSplit's tag on an increment it set.
-    private static final String SPLIT_MARK = 'Incremental_ARR(renewal+upsell)';
     private static final String COMPUTED = 'Computed by extractor';
+    // The report's field name for an increment the renewal + upsell split moves.
+    @TestVisible private static final String SPLIT_FIELD = 'Incremental_ARR (renewal + upsell split)';
 
     private final Boolean write;
     private final List<String> lines = new List<String>{ 'extraction,deal,type,field,saved,rederived' };
@@ -41,6 +48,10 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
     public Integer unreadable = 0;
     public Integer forReExtract = 0;
     public Integer notSaved = 0;
+    public Integer splitMoved = 0;
+    // The deals with a change, and (dry run) the money figures that would be written.
+    private final Set<Id> changedOpps = new Set<Id>();
+    private final Map<Id, RenewalUpsellSplit.Unsaved> pending = new Map<Id, RenewalUpsellSplit.Unsaved>();
 
     public OrderFormArrRederiveBatch(Boolean write) {
         this.write = write == true;
@@ -58,7 +69,6 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
 
     public void execute(Database.BatchableContext bc, List<Order_Form_Extraction__c> scope) {
         List<Order_Form_Extraction__c> updates = new List<Order_Form_Extraction__c>();
-        Set<Id> changedOpps = new Set<Id>();
         for (Order_Form_Extraction__c r : [
             SELECT Id, Name, Opportunity__c, Opportunity__r.Name, Opportunity__r.Type, Raw_Response__c,
                    Type__c, Model_Type__c, Annual_Recurring_Revenue__c, Incremental_ARR__c, Resulting_ARR__c,
@@ -98,7 +108,7 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
                         '(not written: a prior ARR of ' + fresh.Base_ARR__c + ' is findable today - re-extract to apply)');
                 }
             } else {
-                Boolean bySplit = r.Derived_Fields__c != null && r.Derived_Fields__c.contains(SPLIT_MARK);
+                Boolean bySplit = RenewalUpsellSplit.setBySplit(r.Derived_Fields__c);
                 Boolean kept = false;
                 for (String f : ARR_FIELDS) {
                     if (f == 'Incremental_ARR__c' && bySplit) continue;
@@ -120,18 +130,17 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
                     upd.Type__c = fresh.Type__c;
                     report(r, 'Type', r.Type__c == null ? '' : r.Type__c, fresh.Type__c);
                 }
-                // Seats, only where one of the two seat rules applies.
-                Boolean restates = freshEvidence.contains(OrderFormExtractionJob.RESTATES_SEATS);
-                if (restates || freshEvidence.contains(OrderFormExtractionJob.OWN_ORDER_FORM)) {
+                // Seats, only where one of the two seat rules applies - and never to blank.
+                if (freshEvidence.contains(OrderFormExtractionJob.RESTATES_SEATS)
+                        || freshEvidence.contains(OrderFormExtractionJob.OWN_ORDER_FORM)) {
                     for (String f : SEAT_FIELDS) {
                         Decimal saved = (Decimal) r.get(f);
                         Decimal now = (Decimal) fresh.get(f);
-                        if (same(saved, now) || (now == null && !restates)) continue;
+                        if (now == null || saved == now) continue;
                         differs = true;
                         upd.put(f, now);
                         evidenceKeys.add(f.removeEnd('__c'));
-                        report(r, f.removeEnd('__c'), saved == null ? '' : String.valueOf(saved),
-                            now == null ? '(blank - not derived)' : String.valueOf(now));
+                        report(r, f.removeEnd('__c'), saved == null ? '' : String.valueOf(saved), String.valueOf(now));
                     }
                 }
                 // The lines check, where it was run against the figures now on the row.
@@ -155,12 +164,17 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
             }
             if (!differs) continue;
             changed++;
+            if (r.Opportunity__c != null) changedOpps.add(r.Opportunity__c);
             if (write) {
                 if (String.isBlank(r.Model_Type__c) && fresh.Model_Type__c != null) upd.Model_Type__c = fresh.Model_Type__c;
                 upd.Extract_Evidence__c = mergeEvidence(r.Extract_Evidence__c, fresh.Extract_Evidence__c, evidenceKeys);
-                upd.Derived_Fields__c = mergeTags(r.Derived_Fields__c, fresh.Derived_Fields__c);
+                upd.Derived_Fields__c = RenewalUpsellSplit.joinTags(
+                    new List<String>{ r.Derived_Fields__c, fresh.Derived_Fields__c });
                 updates.add(upd);
-                if (r.Opportunity__c != null) changedOpps.add(r.Opportunity__c);
+            } else {
+                // What the split would see once this row is written (null = as saved).
+                pending.put(r.Id, new RenewalUpsellSplit.Unsaved((Decimal) upd.get('Annual_Recurring_Revenue__c'),
+                    (Decimal) upd.get('Base_ARR__c'), (Decimal) upd.get('Incremental_ARR__c')));
             }
         }
         if (!updates.isEmpty()) {
@@ -168,22 +182,30 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
             for (Integer i = 0; i < saves.size(); i++) {
                 if (saves[i].isSuccess()) continue;
                 notSaved++;
-                lines.add(String.join(new List<String>{ String.valueOf(updates[i].Id), '', '', 'NOT SAVED', '',
-                    csv(saves[i].getErrors().isEmpty() ? 'the update failed' : saves[i].getErrors()[0].getMessage()) }, ','));
+                lines.add(notSavedLine(updates[i].Id, saves[i]));
             }
-            // The paper totals moved: the renewal + upsell pairs are split again.
-            RenewalUpsellSplit.applyForOpportunities(changedOpps);
         }
     }
 
     public void finish(Database.BatchableContext bc) {
+        String splitNote;
+        try {
+            splitAgain();
+            splitNote = write
+                ? ' The renewal + upsell split was run again for the changed deals and moved ' + splitMoved
+                    + ' increment(s) (the "' + SPLIT_FIELD + '" lines).'
+                : ' On a write the renewal + upsell split runs again for the changed deals and would move '
+                    + splitMoved + ' increment(s) (the "' + SPLIT_FIELD + '" lines).';
+        } catch (Exception e) {
+            splitNote = ' The renewal + upsell split could NOT be run again (' + e.getMessage()
+                + '): run scripts/apex/splitRenewalUpsellPairs.apex.';
+        }
         lines.add('');
         lines.add('# ' + (write ? 'Written' : 'Dry run (nothing written)') + ': ' + checked + ' checked, ' + changed
             + ' with a change, ' + forReExtract + ' to re-extract (listed, not written), ' + unreadable
             + ' whose stored reply could not be re-read.'
             + (notSaved > 0 ? ' ' + notSaved + ' could NOT be saved (see the NOT SAVED lines).' : '')
-            + (write ? ' Renewal + upsell pairs were split again.'
-                     : ' Increments set by the renewal + upsell split are not listed: they are split again on a write.'));
+            + splitNote);
         insert new ContentVersion(
             Title = REPORT_TITLE + (write ? ' (written) ' : ' (dry run) ') + System.now().format('yyyy-MM-dd HH:mm'),
             PathOnClient = 'arr-rederivation.csv',
@@ -191,12 +213,70 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
         );
     }
 
-    // The stored reply through the current code, against the prior ARR the row was
-    // saved with and its saved lines. Null when it cannot be re-read.
+    // The paper totals moved, so the renewal + upsell pairs on the changed deals' accounts
+    // are split again: saved on a write, planned over the unsaved figures on a dry run.
+    // Each increment the split moves is listed (saved = the figure before the split).
+    private void splitAgain() {
+        if (changedOpps.isEmpty()) return;
+        List<Order_Form_Extraction__c> plan = RenewalUpsellSplit.planForOpportunities(changedOpps, write ? null : pending);
+        if (plan.isEmpty()) return;
+        Set<Id> planIds = new Set<Id>();
+        for (Order_Form_Extraction__c c : plan) planIds.add(c.Id);
+        Map<Id, Order_Form_Extraction__c> asSaved = new Map<Id, Order_Form_Extraction__c>([
+            SELECT Id, Name, Opportunity__r.Name, Opportunity__r.Type, Incremental_ARR__c
+            FROM Order_Form_Extraction__c WHERE Id IN :planIds
+        ]);
+        List<Database.SaveResult> saves = write ? Database.update(plan, false) : null;
+        for (Integer i = 0; i < plan.size(); i++) {
+            Order_Form_Extraction__c r = asSaved.get(plan[i].Id);
+            if (r == null) continue;
+            if (saves != null && !saves[i].isSuccess()) {
+                notSaved++;
+                lines.add(notSavedLine(plan[i].Id, saves[i]));
+                continue;
+            }
+            splitMoved++;
+            RenewalUpsellSplit.Unsaved unsaved = pending.get(r.Id);
+            Decimal was = (unsaved != null && unsaved.incrementalArr != null)
+                ? unsaved.incrementalArr : r.Incremental_ARR__c;
+            report(r, SPLIT_FIELD, was == null ? '' : String.valueOf(was), String.valueOf(plan[i].Incremental_ARR__c));
+        }
+    }
+
+    private static String notSavedLine(Id rowId, Database.SaveResult save) {
+        return String.join(new List<String>{ String.valueOf(rowId), '', '', 'NOT SAVED', '',
+            csv(save.getErrors().isEmpty() ? 'the update failed' : save.getErrors()[0].getMessage()) }, ',');
+    }
+
+    // The seat base a row was saved against, where its notes say that came from a prior
+    // paper: its saved total less the seats it added. Null otherwise - the live
+    // Contract's seats are not pinned, and a row already restated has no base to recover.
+    @TestVisible
+    private static Decimal savedSeatBase(Order_Form_Extraction__c r) {
+        if (r.Seats_Added__c == null || r.Resulting_Seats__c == null || String.isBlank(r.Extract_Evidence__c)) return null;
+        String seatNotes = '';
+        try {
+            Map<String, Object> ev = (Map<String, Object>) JSON.deserializeUntyped(r.Extract_Evidence__c);
+            for (String k : new List<String>{ 'Seats_Added', 'Resulting_Seats' }) {
+                if (ev.get(k) != null) seatNotes += JSON.serialize(ev.get(k));
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        if (!seatNotes.contains(OrderFormExtractionJob.PRIOR_PAPER)
+                || seatNotes.contains(OrderFormExtractionJob.RESTATES_SEATS)) return null;
+        Decimal seatBase = r.Resulting_Seats__c - r.Seats_Added__c;
+        return seatBase > 0 ? seatBase : null;
+    }
+
+    // The stored reply through the current code, against the prior position the row was
+    // saved with (its prior ARR; its seat base where a prior paper gave it) and its saved
+    // lines. Null when it cannot be re-read.
     private static Order_Form_Extraction__c rederive(Order_Form_Extraction__c r) {
         if (String.isBlank(r.Raw_Response__c)) return null;
-        OrderFormExtractionJob.pinnedPrior = r.Base_ARR__c == null
-            ? null : new OrderFormExtractionJob.PriorPosition(r.Base_ARR__c);
+        Decimal seatBase = savedSeatBase(r);
+        OrderFormExtractionJob.pinnedPrior = (r.Base_ARR__c == null && seatBase == null)
+            ? null : new OrderFormExtractionJob.PriorPosition(r.Base_ARR__c, seatBase);
         OrderFormExtractionJob.savedLines = r.Line_Items__c;
         try {
             return OrderFormExtractionJob.rebuildFromReply(r.Opportunity__c, new List<Id>(), r.Raw_Response__c);
@@ -246,18 +326,6 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
             return saved;
         }
         return JSON.serialize(out).left(32768);
-    }
-
-    private static String mergeTags(String saved, String fresh) {
-        Set<String> tags = new Set<String>();
-        List<String> out = new List<String>();
-        for (String s : new List<String>{ saved, fresh }) {
-            if (String.isBlank(s)) continue;
-            for (String t : s.split(';')) {
-                if (String.isNotBlank(t) && tags.add(t.trim())) out.add(t.trim());
-            }
-        }
-        return out.isEmpty() ? null : String.join(out, ';').left(255);
     }
 
     private static String csv(String v) {

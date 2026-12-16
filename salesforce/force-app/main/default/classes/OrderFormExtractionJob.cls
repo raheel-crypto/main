@@ -1316,19 +1316,29 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
     // position. RenewalUpsellSplit reads it: that increment is a default, not stated.
     public static final String OWN_ORDER_FORM = 'An order form of its own on an Upsell opportunity';
     // The start of the note where a restating paper's seat count is the contract's
-    // total. OrderFormArrRederiveBatch rewrites seats only where it applies.
+    // total against a prior paper's. OrderFormArrRederiveBatch rewrites seats only
+    // where it applies.
     public static final String RESTATES_SEATS = 'Paper restates the contract at';
+    // The start of the note on an Upsell sold with a Renewal (one paper for both): the
+    // paper is not the upsell's own order form, and RenewalUpsellSplit sets its increment.
+    public static final String SOLD_WITH_RENEWAL = 'Not set: sold with the renewal';
+    // How the notes name a prior paper. OrderFormArrRederiveBatch reads it in saved notes.
+    public static final String PRIOR_PAPER = 'prior paper (';
 
-    // Re-derivation only (OrderFormArrRederiveBatch): the prior ARR an extraction was
-    // saved against. While set, the amendment baseline and the renewal base are this
-    // figure, not the org as it is today - which has moved on since the deal closed -
-    // so a re-derivation changes only what the rules change.
+    // Re-derivation only (OrderFormArrRederiveBatch): the prior position an extraction
+    // was saved against - its prior ARR, and its seat base where that came from a prior
+    // paper. While set, the amendment baseline and the renewal base are these figures,
+    // not the org as it is today - which has moved on since the deal closed - so a
+    // re-derivation changes only what the rules change. Either may be null (not pinned).
     public class PriorPosition {
         public Decimal arr;
+        public Decimal seats;
         public PriorPosition(Decimal arr) { this.arr = arr; }
+        public PriorPosition(Decimal arr, Decimal seats) { this.arr = arr; this.seats = seats; }
     }
     public static PriorPosition pinnedPrior;
     private static final String PINNED_SOURCE = 'the prior ARR this extraction was saved against';
+    private static final String PINNED_SEATS_SOURCE = 'the prior paper\'s seats this extraction was saved against,';
     // Re-derivation only: the extraction's saved lines (Line_Items__c), used when the
     // stored reply has none - lines read later by the lines backfill are in no reply.
     public static String savedLines;
@@ -2380,12 +2390,24 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                     // 56-seat Equity Research contract), closed on an Upsell opportunity. The
                     // paper reads as new business and the deal has no prior position - no base
                     // opportunity, no earlier paper on its contract - so all of it is the increase.
-                    inc = totalAnnual;
-                    standsAlone = true;
-                    d.mark('Incremental_ARR', OWN_ORDER_FORM + ': the paper reads as New Business and no prior '
-                        + 'position was found for the deal (no base opportunity, no earlier paper on its contract), '
-                        + 'so all of its ARR ' + totalAnnual + ' is the increase. If it adds to a contract the account '
-                        + 'already holds, set the Base Opportunity and re-extract.');
+                    Opportunity renewal = renewalSoldWith(parentOpp);
+                    if (renewal == null) {
+                        inc = totalAnnual;
+                        standsAlone = true;
+                        d.mark('Incremental_ARR', OWN_ORDER_FORM + ': the paper reads as New Business and no prior '
+                            + 'position was found for the deal (no base opportunity, no earlier paper on its contract), '
+                            + 'so all of its ARR ' + totalAnnual + ' is the increase. If it adds to a contract the account '
+                            + 'already holds, set the Base Opportunity and re-extract.');
+                    } else {
+                        // Gilder Gagnon: a renewal (21,000) and its "Renewal Upsell" (9,000) closed
+                        // the same day on one paper of 30,000. That paper is not the upsell's own
+                        // order form: its 30,000 is not the increase, nor its 10 seats the seats added.
+                        d.mark('Incremental_ARR', SOLD_WITH_RENEWAL + ' [' + renewal.Name + '] (closing '
+                            + String.valueOf(renewal.CloseDate) + '), so this paper is not an order form of the '
+                            + 'upsell\'s own and its ARR ' + totalAnnual + ' is not all the increase. The renewal + '
+                            + 'upsell split sets the increase once both are read: the paper\'s total minus what the '
+                            + 'renewal booked.');
+                    }
                 }
             } else if (inc != null && baseArr != null) {
                 row.Base_ARR__c = baseArr;
@@ -2428,10 +2450,11 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                         + base.seatsSource + ' ' + baseSeats + '): they are the contract\'s total, not seats added '
                         + 'on top - none are added.');
                 } else {
-                    // Raymond James: the live Contract's 810 already counted this deal's 750.
-                    d.mark('Resulting_Seats', RESTATES_SEATS + ' ' + totalSeats + ' seats, as it restates its ARR. '
-                        + base.seatsSource + ' ' + baseSeats + ' may already count this deal, so the seats added '
-                        + 'are not derived.');
+                    // Raymond James: the live Contract's 810 already counted this deal's 750. The
+                    // note does not start with RESTATES_SEATS: a re-derivation leaves these seats.
+                    d.mark('Resulting_Seats', 'Paper states ' + totalSeats + ' seats and restates the contract\'s ARR, '
+                        + 'so they are the contract\'s total. ' + base.seatsSource + ' ' + baseSeats
+                        + ' may already count this deal, so the seats added are not derived.');
                 }
             } else if (isUpsell && added == null && totalSeats != null && baseSeats != null && totalSeats < baseSeats) {
                 // A new schedule's own seat count, not the contract's total.
@@ -2937,6 +2960,23 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         return cs.isEmpty() ? null : cs[0];
     }
 
+    // The Renewal opportunity an Upsell was sold with: on the same account, closing
+    // within RenewalUpsellSplit.WINDOW_DAYS of it, won or still open. One paper usually
+    // covers both, and RenewalUpsellSplit shares its growth between them. Null when none.
+    @TestVisible
+    private static Opportunity renewalSoldWith(Opportunity parentOpp) {
+        if (parentOpp == null || parentOpp.AccountId == null || parentOpp.CloseDate == null) return null;
+        Date earliest = parentOpp.CloseDate.addDays(-RenewalUpsellSplit.WINDOW_DAYS);
+        Date latest = parentOpp.CloseDate.addDays(RenewalUpsellSplit.WINDOW_DAYS);
+        List<Opportunity> renewals = [
+            SELECT Id, Name, CloseDate FROM Opportunity
+            WHERE AccountId = :parentOpp.AccountId AND Type = 'Renewal' AND Id != :parentOpp.Id
+              AND CloseDate >= :earliest AND CloseDate <= :latest AND (IsWon = true OR IsClosed = false)
+            ORDER BY CloseDate DESC LIMIT 1
+        ];
+        return renewals.isEmpty() ? null : renewals[0];
+    }
+
     // Oppenheimer IBD: an upsell closed on an order form of its own gets a NEW contract,
     // whose ARR__c and seats are this deal's own figures as booked - not a position
     // before it (its "prior ARR" of 1,063,307 left an increment of 75,524.58). The
@@ -2962,7 +3002,8 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
     //     the total this paper states (it already includes this deal), or the
     //     contract is the deal's own new one (isDealsOwnContract).
     //  3. ARR only: the base opportunity's ARR.
-    // A re-derivation pins the ARR to the one the extraction was saved against (pinnedPrior).
+    // A re-derivation pins the ARR, and a prior paper's seats, to the ones the extraction
+    // was saved against (pinnedPrior).
     private class Baseline {
         Decimal arr;
         String arrSource;
@@ -3004,7 +3045,7 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                 // The base deal precedes its amendments by definition; dates only
                 // order the other amendments (same-day, same-second ties are common).
                 if (!baseIds.contains(p.Opportunity__c) && !closedBefore(p.Opportunity__r, myClose, myCreated)) continue;
-                String what = 'prior paper (' + (p.Opportunity__r.Type == null ? 'deal' : p.Opportunity__r.Type)
+                String what = PRIOR_PAPER + (p.Opportunity__r.Type == null ? 'deal' : p.Opportunity__r.Type)
                     + ' closed ' + String.valueOf(p.Opportunity__r.CloseDate) + ')';
                 if (b.arr == null && p.Annual_Recurring_Revenue__c != null) {
                     b.arr = p.Annual_Recurring_Revenue__c;
@@ -3034,7 +3075,12 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
 
         String govName = (gov == null) ? null : 'governing Contract ' + gov.ContractNumber;
         Boolean liveIsPrior = gov != null && !isDealsOwnContract(parentOpp, gov);
-        if (pinnedPrior != null) {
+        if (pinnedPrior != null && pinnedPrior.seats != null) {
+            b.seats = pinnedPrior.seats;
+            b.seatsSource = PINNED_SEATS_SOURCE;
+            b.seatsFromPaper = true;
+        }
+        if (pinnedPrior != null && pinnedPrior.arr != null) {
             b.arr = pinnedPrior.arr;
             b.arrSource = PINNED_SOURCE;
         } else {
