@@ -301,8 +301,15 @@ public with sharing class OrderFormVerification {
 
         Decimal paperSeats = amend ? r.Seats_Added__c : r.Seat_Licenses__c;
         Decimal sfSeats = o.Seat_Licenses__c;
+        // An upsell is booked with the seats it adds or, on a paper that restates the
+        // contract (William Blair: 900 users, none added), with the paper's seat count.
+        Boolean bookedAsTotal = amend && sfSeats != null && sfSeats != 0 && paperSeats != sfSeats
+            && r.Seat_Licenses__c == sfSeats;
         if (sfSeats != null && sfSeats != 0) {
-            if (paperSeats == null) {
+            if (bookedAsTotal) {
+                notes.add('Seats: ' + sfSeats + ' on the paper and the Opportunity (the paper\'s seat count'
+                    + (paperSeats == null ? '' : '; ' + paperSeats + ' added') + ') - match.');
+            } else if (paperSeats == null) {
                 notes.add('Seats: the Opportunity has ' + sfSeats + '; the paper states none' + (amend ? ' added' : '') + '.');
             } else if (paperSeats != sfSeats) {
                 Discrepancy dsc = new Discrepancy();
@@ -324,6 +331,12 @@ public with sharing class OrderFormVerification {
         }
         dates(notes, 'Start date', r.Contract_Start_Date__c, o.Contract_Start_Date__c);
         dates(notes, 'End date', r.Contract_End_Date__c, o.Contract_End_Date__c);
+        // Oppenheimer: read as New Business, and the Opportunity became an Upsell eight
+        // minutes later. The extraction's figures were worked out under the old Type.
+        if (o.Type != null && r.Type__c != null && r.Type__c != o.Type && r.Type__c != 'Pilot' && o.Type != 'Pilot') {
+            notes.add('Type: the extraction was worked out as ' + r.Type__c + '; the Opportunity is now ' + o.Type
+                + ' - re-extract so its ARR fields follow.');
+        }
 
         if (r.Lines_Mismatch__c == true) {
             Discrepancy dsc = new Discrepancy();

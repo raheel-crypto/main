@@ -1166,6 +1166,431 @@ private class OrderFormExtractorTest {
         System.assert(report.VersionData.toString().contains('Annual_Recurring_Revenue,4160700'), report.VersionData.toString());
     }
 
+    // ===== The ARR the row states: TD, Oppenheimer IBD, William Blair (16 Dec 2026) =====
+
+    // TD as it is on file (OFE-05306): an Upsell that restates the contract, with each
+    // contract year on its own lines and the hosting line the stated fees include.
+    private static Map<String, Object> tdUpsellPaper() {
+        Map<String, Object> paper = tdPaper();
+        paper.put('Type', 'Upsell');
+        paper.put('Line_Items', new List<Object>{
+            new Map<String, Object>{ 'product' => 'Rogo Seats', 'label' => 'Platform Fee Contract Year 1',
+                'quantity' => 1429, 'amount' => 1571900, 'basis' => 'Annual', 'period' => 'year' },
+            new Map<String, Object>{ 'product' => 'Rogo Seats', 'label' => 'Platform Fee Contract Year 2',
+                'quantity' => 1429, 'amount' => 1634776, 'basis' => 'Annual', 'period' => 'year', 'change' => 'Total' },
+            new Map<String, Object>{ 'product' => 'Paid Credits', 'label' => 'Credit Commitment Contract Year 1',
+                'quantity' => 124440000, 'amount' => 2488800, 'basis' => 'Annual', 'period' => 'year' },
+            new Map<String, Object>{ 'product' => 'Paid Credits', 'label' => 'Credit Commitment Contract Year 2',
+                'quantity' => 146400000, 'amount' => 2928000, 'basis' => 'Annual', 'period' => 'year' },
+            new Map<String, Object>{ 'product' => 'Hosting', 'label' => 'Hosting Fee', 'quantity' => 1,
+                'amount' => 100000, 'basis' => 'Annual', 'period' => 'year',
+                'quote' => 'Hosting Fee: USD $100,000.00 per Contract Year for a single-tenant deployment of the Platform' } });
+        return paper;
+    }
+
+    // An Upsell opportunity on a base deal whose paper on file has this ARR and these seats.
+    private static Opportunity upsellOn(String name, Decimal priorArr, Decimal priorSeats) {
+        Opportunity baseOpp = insertOpp(name + ' base', 'Closed Won');
+        insert new Order_Form_Extraction__c(Opportunity__c = baseOpp.Id, Extraction_Status__c = 'Success',
+            Is_Current__c = true, Extracted_At__c = System.now().addDays(-90), Type__c = 'New Business',
+            Annual_Recurring_Revenue__c = priorArr, Seat_Licenses__c = priorSeats);
+        Opportunity up = new Opportunity(Name = name, StageName = '5 - Contracting', CloseDate = Date.today(),
+            Type = 'Upsell', Base_Opportunity__c = baseOpp.Id);
+        insert up;
+        return up;
+    }
+
+    @isTest
+    static void terminalFrom_placesTheStatedFeesAgainstThePhases() {
+        OrderFormExtractionJob.RampRead td = OrderFormExtractionJob.readRamp(JSON.serialize(tdRamp()),
+            Date.newInstance(2026, 12, 30), 1571900, 2488800);
+        System.assertEquals(4060700, td.startSum);
+        System.assertEquals(4562776, td.endSum);
+        System.assertEquals(502076, td.stepUp);
+        System.assertEquals(8623476, td.phaseTotal, 'the two phases that state fees');
+        System.assertEquals('2027-12-30', td.fromDate);
+
+        // Year one with the hosting fee the phases do not list: the step-up is added.
+        OrderFormExtractionJob.TerminalRead t = OrderFormExtractionJob.terminalFrom(4160700, td, 100000);
+        System.assertEquals('start', t.reading);
+        System.assertEquals(4662776, t.arr);
+        System.assertEquals(4160700, t.yearOne);
+        // Already the last phase's run rate: left as stated.
+        t = OrderFormExtractionJob.terminalFrom(4662776, td, 100000);
+        System.assertEquals('end', t.reading);
+        System.assertEquals(4662776, t.arr);
+        System.assertEquals(4160700, t.yearOne);
+
+        // Truist: "TOTAL $2,017,942.50" is both years added together.
+        OrderFormExtractionJob.RampRead truist = OrderFormExtractionJob.readRamp(JSON.serialize(new List<Object>{
+            new Map<String, Object>{ 'effective_date' => '2025-12-31', 'seats' => 650, 'platform_fee_annual' => 900742.50 },
+            new Map<String, Object>{ 'effective_date' => '2026-12-31', 'seats' => 650, 'platform_fee_annual' => 1116000 } }),
+            Date.newInstance(2025, 12, 31), 900742.50, null);
+        t = OrderFormExtractionJob.terminalFrom(2017942.50, truist, 0);
+        System.assertEquals('term', t.reading);
+        System.assertEquals(1116000, t.arr, 'the last year, not both years plus the step-up');
+        System.assertEquals(900742.50, t.yearOne);
+        // The years' average.
+        t = OrderFormExtractionJob.terminalFrom(1008371.25, truist, 0);
+        System.assertEquals('mean', t.reading);
+        System.assertEquals(1116000, t.arr);
+        // A figure the phases do not explain is left alone.
+        System.assertEquals(null, OrderFormExtractionJob.terminalFrom(3500000, truist, 0));
+        // A step that equals the fixed fees: year one with them, or the last year without - not told apart.
+        System.assertEquals(null, OrderFormExtractionJob.terminalFrom(1116000, truist, 215257.50));
+    }
+
+    @isTest
+    static void extractionJob_upsellTerminalArrHostingAndIncrement() {
+        // TD: ARR is the terminal run rate, the hosting fee is filled from its line, and the
+        // increment is that ARR less the pilot's $310,000.
+        Opportunity up = upsellOn('TD CIB expansion', 310000, 100);
+        Test.startTest();
+        Order_Form_Extraction__c row = OrderFormExtractionJob.buildFromResponseBody(up.Id, new List<Id>(),
+            makeAnthropicResponse(tdUpsellPaper()));
+        Test.stopTest();
+
+        System.assertEquals('Upsell', row.Type__c);
+        System.assertEquals(4662776, row.Annual_Recurring_Revenue__c, 'the terminal run rate, not contract year 1');
+        System.assertEquals(4662776, row.Resulting_ARR__c);
+        System.assertEquals(310000, row.Base_ARR__c);
+        System.assertEquals(4352776, row.Incremental_ARR__c, '4,662,776 - 310,000');
+        System.assertEquals(100000, row.Platform_Connection_Fee__c, 'the hosting line the stated fees include');
+        System.assertEquals(8670576, row.Total_Contract_Value__c, 'as stated');
+        System.assertEquals(false, row.Lines_Mismatch__c, 'each contract year on its own lines is not a misread');
+        System.assert(row.Extract_Evidence__c.contains('terminal run rate from 2027-12-30'), row.Extract_Evidence__c);
+        System.assert(row.Extract_Evidence__c.contains('contract year 1 is 4160700'), row.Extract_Evidence__c);
+        System.assert(row.Extract_Evidence__c.contains('prices each contract year on its own lines'), row.Extract_Evidence__c);
+        System.assert(!row.Extract_Evidence__c.contains('exceed the itemization'), row.Extract_Evidence__c);
+        Map<String, Object> evidence = (Map<String, Object>) JSON.deserializeUntyped(row.Extract_Evidence__c);
+        System.assert(evidence.containsKey('Annual_Recurring_Revenue'), 'the rule is shown on the ARR: ' + evidence.keySet());
+        System.assert(evidence.containsKey('Platform_Connection_Fee'), evidence.keySet());
+    }
+
+    @isTest
+    static void extractionJob_multiYearTotalOfEveryYearAndSeatOnlyPhases() {
+        Opportunity opp = new Opportunity(Name = 'Two years in one total', StageName = 'Closed Won',
+            CloseDate = Date.today(), Type = 'New Business');
+        insertOppSafely(opp);
+        // Truist: the stated total adds both contract years together.
+        Order_Form_Extraction__c both = OrderFormExtractionJob.buildFromResponseBody(opp.Id, new List<Id>(),
+            makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'New Business', 'Contract_Start_Date' => '2025-12-31', 'Contract_End_Date' => '2027-12-30',
+                'Contract_Length_Months' => 24, 'Value_Basis' => 'Annual', 'Seat_Licenses' => 650,
+                'License_Fees' => 900742.50, 'Recurring_Fees_Stated' => 2016742.50, 'Total_Contract_Value' => 2016742.50,
+                'Ramp_Schedule' => new List<Object>{
+                    new Map<String, Object>{ 'effective_date' => '2025-12-31', 'seats' => 650, 'platform_fee_annual' => 900742.50 },
+                    new Map<String, Object>{ 'effective_date' => '2026-12-31', 'seats' => 650, 'platform_fee_annual' => 1116000 } },
+                'Line_Items' => new List<Object>{
+                    new Map<String, Object>{ 'product' => 'Rogo Seats', 'label' => 'User Licenses - Year 1', 'quantity' => 650,
+                        'amount' => 900742.50, 'basis' => 'Annual', 'period' => 'year' },
+                    new Map<String, Object>{ 'product' => 'Rogo Seats', 'label' => 'User Licenses - Year 2', 'quantity' => 650,
+                        'amount' => 1116000, 'basis' => 'Annual', 'period' => 'year' } } }));
+        System.assertEquals(1116000, both.Annual_Recurring_Revenue__c, 'the last year\'s fees, not both years');
+        System.assertEquals(1116000, both.Incremental_ARR__c);
+        System.assertEquals(false, both.Lines_Mismatch__c);
+        System.assert(both.Extract_Evidence__c.contains('every contract year added together'), both.Extract_Evidence__c);
+
+        // Raymond James: later phases that only add seats change no fee - ARR as stated.
+        Order_Form_Extraction__c seatsOnly = OrderFormExtractionJob.buildFromResponseBody(opp.Id, new List<Id>(),
+            makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'New Business', 'Contract_Start_Date' => '2026-08-28', 'Contract_End_Date' => '2028-08-27',
+                'Contract_Length_Months' => 24, 'Value_Basis' => 'Annual', 'Seat_Licenses' => 750,
+                'License_Fees' => 750000, 'Credit_Commit_Fee' => 750000, 'Recurring_Fees_Stated' => 1500000,
+                'Ramp_Schedule' => new List<Object>{
+                    new Map<String, Object>{ 'effective_date' => '2026-08-28', 'seats' => 250 },
+                    new Map<String, Object>{ 'effective_date' => '2026-09-28', 'seats' => 500 },
+                    new Map<String, Object>{ 'effective_date' => '2026-10-28', 'seats' => 750 } } }));
+        System.assertEquals(1500000, seatsOnly.Annual_Recurring_Revenue__c);
+        System.assert(seatsOnly.Extract_Evidence__c == null || !seatsOnly.Extract_Evidence__c.contains('Terminal ARR'),
+            seatsOnly.Extract_Evidence__c);
+
+        // Stated fees that fit neither end of the phases: left as stated and marked.
+        Order_Form_Extraction__c neither = OrderFormExtractionJob.buildFromResponseBody(opp.Id, new List<Id>(),
+            makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'New Business', 'Contract_Start_Date' => '2026-01-01', 'Contract_End_Date' => '2027-12-31',
+                'Contract_Length_Months' => 24, 'Value_Basis' => 'Annual',
+                'License_Fees' => 100000, 'Recurring_Fees_Stated' => 400000,
+                'Ramp_Schedule' => new List<Object>{
+                    new Map<String, Object>{ 'effective_date' => '2026-01-01', 'seats' => 10, 'platform_fee_annual' => 100000 },
+                    new Map<String, Object>{ 'effective_date' => '2027-01-01', 'seats' => 10, 'platform_fee_annual' => 120000 } } }));
+        System.assertEquals(400000, neither.Annual_Recurring_Revenue__c);
+        System.assert(neither.Extract_Evidence__c.contains('terminal ARR not derived'), neither.Extract_Evidence__c);
+    }
+
+    // Oppenheimer IBD (OFE-05297) as its reply reads: a New Business order form for 230 users.
+    private static Map<String, Object> ownOrderFormPaper() {
+        return new Map<String, Object>{
+            'Type' => 'New Business', 'Contract_Start_Date' => '2026-12-15', 'Contract_End_Date' => '2027-09-28',
+            'Contract_Length_Months' => 9.5, 'Value_Basis' => 'Annual', 'Seat_Licenses' => 230,
+            'License_Fees' => 345000, 'Total_Contract_Value' => 901575,
+            'Credit_Commit' => true, 'Credits_Purchased' => 34564765, 'Credits_Period' => 'contract',
+            'Line_Items' => new List<Object>{
+                new Map<String, Object>{ 'product' => 'Rogo Seats', 'label' => 'Platform Fee', 'quantity' => 230,
+                    'amount' => 273125, 'basis' => 'Term', 'quote' => 'Platform Fee: USD $345,000 per year for the 230 '
+                        + 'Committed Users, prorated for the Initial Subscription Period for a total of USD $273,125' },
+                new Map<String, Object>{ 'product' => 'Paid Credits', 'label' => 'Credit Commitment',
+                    'quantity' => 34564765, 'amount' => 628450, 'basis' => 'Term', 'period' => 'contract',
+                    'quote' => 'Credit Commitment: USD $628,450 for the Initial Subscription Period' } } };
+    }
+
+    @isTest
+    static void extractionJob_ownOrderFormOnAnUpsellOppIsAllIncrement() {
+        // The deal closed on an Upsell opportunity with a NEW contract of its own, which
+        // already holds the deal's booked figures. They are not a position before it.
+        Account a = new Account(Name = 'Own Order Form Co');
+        insert a;
+        Contract c = new Contract(AccountId = a.Id, Status = 'Draft', StartDate = Date.today(), ContractTerm = 12,
+            ARR__c = 1063307, Seat_Licenses__c = 208);
+        insert c;
+        Opportunity opp = new Opportunity(Name = 'Wall to wall IBD', StageName = 'Closed Won', CloseDate = Date.today(),
+            AccountId = a.Id, Type = 'Upsell', ContractId = c.Id);
+        insertOppSafely(opp);
+        Test.setCreatedDate(opp.Id, System.now().addDays(-45));   // the opportunity predates its contract
+        Opportunity loaded = [SELECT Id, CreatedDate, ContractId, Base_Opportunity__c, Base_Opportunity__r.ContractId
+                              FROM Opportunity WHERE Id = :opp.Id];
+        System.assert(OrderFormExtractionJob.isDealsOwnContract(loaded, OrderFormExtractionJob.loadGoverningContract(loaded)),
+            'made after the opportunity, with no other won deal on it');
+
+        Test.startTest();
+        Order_Form_Extraction__c row = OrderFormExtractionJob.buildFromResponseBody(opp.Id, new List<Id>(),
+            makeAnthropicResponse(ownOrderFormPaper()));
+        Test.stopTest();
+
+        System.assertEquals('Upsell', row.Type__c, 'the opportunity\'s Type');
+        System.assertEquals('New Business', row.Model_Type__c, 'the paper\'s own reading');
+        System.assertNotEquals(null, row.Credit_Commit_Fee__c);
+        System.assertEquals(345000 + row.Credit_Commit_Fee__c, row.Annual_Recurring_Revenue__c,
+            'the platform fee + the annualised credit commitment');
+        System.assertEquals(row.Annual_Recurring_Revenue__c, row.Incremental_ARR__c,
+            'an order form of its own: all of it is the increase, not ARR - the new contract\'s 1,063,307');
+        System.assertEquals(null, row.Base_ARR__c);
+        System.assertEquals(230, row.Seats_Added__c);
+        System.assertEquals(230, row.Resulting_Seats__c);
+        System.assertEquals(901575, row.Total_Contract_Value__c);
+        System.assertEquals(false, row.Lines_Mismatch__c);
+        System.assert(row.Extract_Evidence__c.contains(OrderFormExtractionJob.OWN_ORDER_FORM), row.Extract_Evidence__c);
+        System.assert(row.Extract_Evidence__c.contains('which the stated fees left out'), row.Extract_Evidence__c);
+        if (row.Contract_Length_Months__c == 9.5) {
+            System.assertEquals(1138831.58, row.Annual_Recurring_Revenue__c);
+            System.assertEquals(1138831.58, row.Incremental_ARR__c);
+        }
+    }
+
+    @isTest
+    static void extractionJob_contractOlderThanTheUpsellIsItsPriorPosition() {
+        // The same paper on an Upsell whose contract was there before it: that contract's
+        // ARR is the prior position, and the paper's total restates it.
+        Account a = new Account(Name = 'Standing Contract Co');
+        insert a;
+        Contract c = new Contract(AccountId = a.Id, Status = 'Draft', StartDate = Date.today().addDays(-200), ContractTerm = 12,
+            ARR__c = 500000, Seat_Licenses__c = 100);
+        insert c;
+        Test.setCreatedDate(c.Id, System.now().addDays(-200));
+        Opportunity opp = new Opportunity(Name = 'Expansion on a standing contract', StageName = '5 - Contracting',
+            CloseDate = Date.today(), AccountId = a.Id, Type = 'Upsell', ContractId = c.Id);
+        insert opp;
+
+        Test.startTest();
+        Order_Form_Extraction__c row = OrderFormExtractionJob.buildFromResponseBody(opp.Id, new List<Id>(),
+            makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'New Business', 'Value_Basis' => 'Annual', 'Seat_Licenses' => 150,
+                'License_Fees' => 600000, 'Recurring_Fees_Stated' => 600000 }));
+        Test.stopTest();
+
+        System.assertEquals(600000, row.Annual_Recurring_Revenue__c);
+        System.assertEquals(500000, row.Base_ARR__c);
+        System.assertEquals(100000, row.Incremental_ARR__c, '600,000 - the standing contract\'s 500,000');
+        System.assertEquals(50, row.Seats_Added__c);
+        System.assert(!row.Extract_Evidence__c.contains(OrderFormExtractionJob.OWN_ORDER_FORM), row.Extract_Evidence__c);
+    }
+
+    @isTest
+    static void extractionJob_restatingPaperStatesTheContractsSeats() {
+        // William Blair (OFE-05317): the paper restates the contract - $3.53M against $1M -
+        // at 900 users where the prior paper had 1,000. 900 is the contract's seat count,
+        // not 900 more (1,900).
+        Opportunity up = upsellOn('William Blair Renewal Upsell', 1000000, 1000);
+        Test.startTest();
+        Order_Form_Extraction__c row = OrderFormExtractionJob.buildFromResponseBody(up.Id, new List<Id>(),
+            makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'Renewal', 'Value_Basis' => 'Annual', 'Contract_Length_Months' => 12, 'Seat_Licenses' => 900,
+                'License_Fees' => 500000, 'Credit_Commit_Fee' => 3030000, 'Platform_Connection_Fee' => 0,
+                'Recurring_Fees_Stated' => 3530000, 'Total_Contract_Value' => 3530000 }));
+        // An amendment keeps the rule for a schedule of its own, whatever its total.
+        Order_Form_Extraction__c rider = OrderFormExtractionJob.buildFromResponseBody(up.Id, new List<Id>(),
+            makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'Upsell', '_is_amendment' => true, 'Value_Basis' => 'Annual', 'Seat_Licenses' => 900,
+                'Recurring_Fees_Stated' => 3530000 }));
+        Test.stopTest();
+
+        System.assertEquals('Upsell', row.Type__c);
+        System.assertEquals('Renewal', row.Model_Type__c);
+        System.assertEquals(3530000, row.Annual_Recurring_Revenue__c);
+        System.assertEquals(1000000, row.Base_ARR__c);
+        System.assertEquals(2530000, row.Incremental_ARR__c);
+        System.assertEquals(0, row.Seats_Added__c, 'none added on top');
+        System.assertEquals(900, row.Resulting_Seats__c, 'not 1,000 + 900');
+        System.assertEquals(900, row.Seat_Licenses__c);
+        System.assert(row.Extract_Evidence__c.contains(OrderFormExtractionJob.RESTATES_SEATS), row.Extract_Evidence__c);
+
+        System.assertEquals(2530000, rider.Incremental_ARR__c);
+        System.assertEquals(900, rider.Seats_Added__c, 'amendment rows are untouched');
+        System.assertEquals(1900, rider.Resulting_Seats__c);
+    }
+
+    @isTest
+    static void extractionJob_commitmentNotAddedWhenTcvIsTheFeesAlone() {
+        Opportunity opp = new Opportunity(Name = 'Commitment inside the fee', StageName = 'Closed Won',
+            CloseDate = Date.today(), Type = 'New Business');
+        insertOppSafely(opp);
+        Map<String, Object> paper = new Map<String, Object>{
+            'Type' => 'New Business', 'Contract_Length_Months' => 12, 'Value_Basis' => 'Annual', 'Seat_Licenses' => 10,
+            'License_Fees' => 100000, 'Credit_Commit_Fee' => 40000, 'Recurring_Fees_Stated' => 100000,
+            'Total_Contract_Value' => 100000 };
+        // The total contract value over the term is the licence fee alone: nothing is added.
+        Order_Form_Extraction__c row = OrderFormExtractionJob.buildFromResponseBody(opp.Id, new List<Id>(),
+            makeAnthropicResponse(paper));
+        System.assertEquals(100000, row.Annual_Recurring_Revenue__c, 'left as stated');
+        System.assert(row.Extract_Evidence__c.contains('not added: the total contract value'), row.Extract_Evidence__c);
+
+        // A total contract value that carries the commitment: added, as before.
+        paper.put('Total_Contract_Value', 140000);
+        row = OrderFormExtractionJob.buildFromResponseBody(opp.Id, new List<Id>(), makeAnthropicResponse(paper));
+        System.assertEquals(140000, row.Annual_Recurring_Revenue__c);
+        System.assert(row.Extract_Evidence__c.contains('which the stated fees left out'), row.Extract_Evidence__c);
+
+        // No total contract value to check against: added, as before.
+        paper.remove('Total_Contract_Value');
+        row = OrderFormExtractionJob.buildFromResponseBody(opp.Id, new List<Id>(), makeAnthropicResponse(paper));
+        System.assertEquals(140000, row.Annual_Recurring_Revenue__c);
+    }
+
+    @isTest
+    static void hostingFee_filledOnlyWhereTheStatedFeesReconcile() {
+        Opportunity opp = new Opportunity(Name = 'Hosting in the total', StageName = 'Closed Won',
+            CloseDate = Date.today(), Type = 'New Business');
+        insertOppSafely(opp);
+        // Raymond James: no hosting line read, but the stated fees' own quote names the fee.
+        Map<String, Object> paper = new Map<String, Object>{
+            'Type' => 'New Business', 'Contract_Length_Months' => 12, 'Value_Basis' => 'Annual', 'Seat_Licenses' => 750,
+            'License_Fees' => 750000, 'Credit_Commit_Fee' => 750000, 'Recurring_Fees_Stated' => 1530000,
+            'Extract_Evidence' => new Map<String, Object>{ 'Recurring_Fees_Stated' => new Map<String, Object>{
+                'quote' => 'Platform Fee $750,000.00 per year + Credit Commitment $750,000.00 per year + Single-Tenant '
+                    + 'Hosting Fee $30,000.00', 'clause' => 'Fee Summary' } } };
+        Order_Form_Extraction__c row = OrderFormExtractionJob.buildFromResponseBody(opp.Id, new List<Id>(),
+            makeAnthropicResponse(paper));
+        System.assertEquals(30000, row.Platform_Connection_Fee__c, '1,530,000 - 750,000 - 750,000');
+        System.assertEquals(1530000, row.Annual_Recurring_Revenue__c, 'unchanged');
+        System.assert(!row.Extract_Evidence__c.contains('exceed the itemization'), row.Extract_Evidence__c);
+
+        // No line and no hosting clause: not guessed - the gap is marked instead.
+        paper.put('Extract_Evidence', new Map<String, Object>{ 'Recurring_Fees_Stated' => new Map<String, Object>{
+            'quote' => 'Total annual fees $1,530,000.00', 'clause' => 'Fee Summary' } });
+        row = OrderFormExtractionJob.buildFromResponseBody(opp.Id, new List<Id>(), makeAnthropicResponse(paper));
+        System.assertEquals(null, row.Platform_Connection_Fee__c);
+        System.assert(row.Extract_Evidence__c.contains('the stated fees exceed the itemization by 30000'),
+            row.Extract_Evidence__c);
+
+        // Hosting priced on a line for each contract year: the lines do not reconcile, so
+        // the fee is not filled with both years' hosting.
+        paper.put('Line_Items', new List<Object>{
+            new Map<String, Object>{ 'product' => 'Hosting', 'label' => 'Hosting Fee Year 1', 'amount' => 30000, 'basis' => 'Annual' },
+            new Map<String, Object>{ 'product' => 'Hosting', 'label' => 'Hosting Fee Year 2', 'amount' => 30000, 'basis' => 'Annual' } });
+        row = OrderFormExtractionJob.buildFromResponseBody(opp.Id, new List<Id>(), makeAnthropicResponse(paper));
+        System.assertEquals(null, row.Platform_Connection_Fee__c);
+    }
+
+    @isTest
+    static void renewalUpsellSplit_defaultedIncrementIsNotAStatedOne() {
+        // An upsell on an order form of its own was given its whole ARR as the increase
+        // (no prior position found). Sold with a renewal on one paper, the split decides.
+        Account a = new Account(Name = 'Pair E');
+        insert a;
+        Opportunity ren = pairOpp(a.Id, 'Renewal', 5, 45000);
+        Opportunity up = pairOpp(a.Id, 'Upsell', 5, 21000);
+        pairRow(ren, 66000, 45000, 21000);
+        Order_Form_Extraction__c upRow = insertExtraction(up.Id, new Map<String, Object>{
+            'Type__c' => 'Upsell', 'Is_Current__c' => true, 'Extraction_Status__c' => 'Incomplete',
+            'Annual_Recurring_Revenue__c' => 66000, 'Incremental_ARR__c' => 66000,
+            'Extract_Evidence__c' => JSON.serialize(new Map<String, Object>{ 'Incremental_ARR' => new Map<String, Object>{
+                'clause' => 'Computed by extractor', 'derived' => OrderFormExtractionJob.OWN_ORDER_FORM + ': ...' } }) });
+
+        Test.startTest();
+        RenewalUpsellSplit.applyForOpportunities(new Set<Id>{ ren.Id });
+        Test.stopTest();
+
+        System.assertEquals(21000, [SELECT Incremental_ARR__c FROM Order_Form_Extraction__c WHERE Id = :upRow.Id].Incremental_ARR__c,
+            'the renewal paper\'s 66,000 less the 45,000 the renewal booked');
+    }
+
+    @isTest
+    static void arrRederive_changesOnlyWhatTheRulesChange() {
+        // A: saved against a prior ARR of 310,000; the base deal's paper has since been
+        //    re-read at 400,000. The increment moves with the paper's own ARR only.
+        Opportunity upA = upsellOn('Rederive pinned', 400000, 100);
+        Order_Form_Extraction__c a = new Order_Form_Extraction__c(Opportunity__c = upA.Id, Is_Current__c = true,
+            Extraction_Status__c = 'Success', Extracted_At__c = System.now(), Type__c = 'Upsell',
+            Contract_Length_Months__c = 24, Annual_Recurring_Revenue__c = 4160700, Resulting_ARR__c = 4160700,
+            Base_ARR__c = 310000, Incremental_ARR__c = 3850700, Seat_Licenses__c = 1429, Seats_Added__c = 1329,
+            Resulting_Seats__c = 1429, Lines_Mismatch__c = true, Raw_Response__c = makeAnthropicResponse(tdUpsellPaper()));
+        // B: saved with no prior ARR; one is findable today. Listed for a re-extract.
+        Opportunity upB = upsellOn('Rederive base found today', 400000, 100);
+        Order_Form_Extraction__c b = new Order_Form_Extraction__c(Opportunity__c = upB.Id, Is_Current__c = true,
+            Extraction_Status__c = 'Success', Extracted_At__c = System.now(), Type__c = 'Upsell',
+            Annual_Recurring_Revenue__c = 150000, Resulting_ARR__c = 150000,
+            Raw_Response__c = makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'Upsell', 'Value_Basis' => 'Annual', 'Recurring_Fees_Stated' => 150000 }));
+        // C: a renewal whose increment the renewal + upsell split set. The ARR becomes the
+        //    terminal run rate; the split's increment is not recomputed against the base.
+        Opportunity renC = new Opportunity(Name = 'Rederive split renewal', StageName = 'Closed Won',
+            CloseDate = Date.today(), Type = 'Renewal', Annual_Recurring_Revenue__c = 55000);
+        insertOppSafely(renC);
+        Order_Form_Extraction__c c = new Order_Form_Extraction__c(Opportunity__c = renC.Id, Is_Current__c = true,
+            Extraction_Status__c = 'Success', Extracted_At__c = System.now(), Type__c = 'Renewal',
+            Contract_Length_Months__c = 24, Annual_Recurring_Revenue__c = 81000, Base_ARR__c = 55000,
+            Incremental_ARR__c = 0, Derived_Fields__c = 'Incremental_ARR;' + RenewalUpsellSplit.MARK,
+            Raw_Response__c = makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'Renewal', 'Contract_Start_Date' => '2026-01-01', 'Contract_End_Date' => '2027-12-31',
+                'Contract_Length_Months' => 24, 'Value_Basis' => 'Annual', 'License_Fees' => 81000,
+                'Recurring_Fees_Stated' => 81000,
+                'Ramp_Schedule' => new List<Object>{
+                    new Map<String, Object>{ 'effective_date' => '2026-01-01', 'seats' => 9, 'platform_fee_annual' => 81000 },
+                    new Map<String, Object>{ 'effective_date' => '2027-01-01', 'seats' => 9, 'platform_fee_annual' => 89000 } } }));
+        insert new List<Order_Form_Extraction__c>{ a, b, c };
+
+        Test.startTest();
+        Database.executeBatch(new OrderFormArrRederiveBatch(true), 10);
+        Test.stopTest();
+
+        Map<Id, Order_Form_Extraction__c> after = new Map<Id, Order_Form_Extraction__c>([
+            SELECT Annual_Recurring_Revenue__c, Resulting_ARR__c, Base_ARR__c, Incremental_ARR__c,
+                   Platform_Connection_Fee__c, Seats_Added__c, Resulting_Seats__c, Lines_Mismatch__c, Extract_Evidence__c
+            FROM Order_Form_Extraction__c WHERE Id IN :new List<Id>{ a.Id, b.Id, c.Id }]);
+        Order_Form_Extraction__c ra = after.get(a.Id);
+        System.assertEquals(4662776, ra.Annual_Recurring_Revenue__c);
+        System.assertEquals(310000, ra.Base_ARR__c, 'the prior ARR it was saved against, not today\'s 400,000');
+        System.assertEquals(4352776, ra.Incremental_ARR__c);
+        System.assertEquals(100000, ra.Platform_Connection_Fee__c);
+        System.assertEquals(false, ra.Lines_Mismatch__c);
+        System.assertEquals(1329, ra.Seats_Added__c, 'seats are rewritten only where a seat rule applies');
+        System.assert(ra.Extract_Evidence__c.contains('Terminal ARR'), ra.Extract_Evidence__c);
+
+        Order_Form_Extraction__c rb = after.get(b.Id);
+        System.assertEquals(150000, rb.Annual_Recurring_Revenue__c);
+        System.assertEquals(null, rb.Incremental_ARR__c, 'not written: a re-extract decides');
+        System.assertEquals(null, rb.Base_ARR__c);
+
+        Order_Form_Extraction__c rc = after.get(c.Id);
+        System.assertEquals(89000, rc.Annual_Recurring_Revenue__c);
+        System.assertEquals(0, rc.Incremental_ARR__c, 'the split\'s increment is the split\'s');
+
+        String report = [SELECT VersionData FROM ContentVersion WHERE Title LIKE 'ARR re-derivation report%' LIMIT 1]
+            .VersionData.toString();
+        System.assert(report.contains('re-extract to apply'), report);
+        System.assert(report.contains('Platform_Connection_Fee,,100000'), report);
+    }
+
     @isTest
     static void extractionJob_computesIncrementalARRForUpsell() {
         // Base Opp has a prior Success extraction with ARR=$118k.

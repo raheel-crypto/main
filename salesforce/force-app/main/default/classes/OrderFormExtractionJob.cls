@@ -1312,6 +1312,27 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
     @TestVisible private static final Set<String> AMEND_TYPES =
         new Set<String>{ 'Upsell', 'Downsell', 'Contract Restructure' };
 
+    // The start of the note on an Upsell opportunity's own order form with no prior
+    // position. RenewalUpsellSplit reads it: that increment is a default, not stated.
+    public static final String OWN_ORDER_FORM = 'An order form of its own on an Upsell opportunity';
+    // The start of the note where a restating paper's seat count is the contract's
+    // total. OrderFormArrRederiveBatch rewrites seats only where it applies.
+    public static final String RESTATES_SEATS = 'Paper restates the contract at';
+
+    // Re-derivation only (OrderFormArrRederiveBatch): the prior ARR an extraction was
+    // saved against. While set, the amendment baseline and the renewal base are this
+    // figure, not the org as it is today - which has moved on since the deal closed -
+    // so a re-derivation changes only what the rules change.
+    public class PriorPosition {
+        public Decimal arr;
+        public PriorPosition(Decimal arr) { this.arr = arr; }
+    }
+    public static PriorPosition pinnedPrior;
+    private static final String PINNED_SOURCE = 'the prior ARR this extraction was saved against';
+    // Re-derivation only: the extraction's saved lines (Line_Items__c), used when the
+    // stored reply has none - lines read later by the lines backfill are in no reply.
+    public static String savedLines;
+
     private static void finishRow(Order_Form_Extraction__c row, Map<String, Object> extracted,
                                   Opportunity parentOpp, Integer currentFileCount, List<String> skipped) {
         Derivations d = new Derivations(extracted.get('Extract_Evidence'));
@@ -1338,6 +1359,9 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         List<OrderFormLines.Line> lines = hasOrderForm == false
             ? new List<OrderFormLines.Line>()
             : OrderFormLines.parse(extracted.get('Line_Items'), row.Contract_Length_Months__c);
+        if (hasOrderForm != false && !extracted.containsKey('Line_Items') && String.isNotBlank(savedLines)) {
+            lines = OrderFormLines.fromJson(savedLines);
+        }
         // With no order form the economics step must not see the model's fee /
         // credit keys either - only the (cleared) row.
         computeEconomics(row, hasOrderForm == false ? new Map<String, Object>() : extracted, parentOpp, d, lines);
@@ -1737,13 +1761,51 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         Decimal booked = parentOpp == null ? null : parentOpp.Annual_Recurring_Revenue__c;
         String bookedNote = (booked == null || (booked - lineTotal).abs() <= Math.max((Decimal) 1, booked.abs() * 0.01))
             ? '' : ' The booked ARR is ' + booked + '.';
-        if (expected != null && (lineTotal - expected).abs() > Math.max((Decimal) 1, expected.abs() * 0.01)) {
+        Boolean apart = expected != null && (lineTotal - expected).abs() > Math.max((Decimal) 1, expected.abs() * 0.01);
+        String yearsNote = apart ? multiYearLinesNote(row, lines, lineTotal, expected, isAmend && !restated, d) : null;
+        if (yearsNote != null) {
+            d.mark('Lines_Recurring_Annual', yearsNote + bookedNote);
+        } else if (apart) {
             row.Lines_Mismatch__c = true;
             d.mark('Lines_Recurring_Annual', 'The lines add up to ' + lineTotal + ' a year but ' + against + ' is '
                 + expected + ' - a line or the total was misread.' + bookedNote);
         } else if (bookedNote != '') {
             d.mark('Lines_Recurring_Annual', 'The lines add up to ' + lineTotal + ' a year.' + bookedNote);
         }
+    }
+
+    private static final Pattern LATER_YEAR = Pattern.compile(
+        '(?i)\\b(year\\s*(2|3|4|5|two|three|four|five)|(second|third|fourth|fifth)\\s+(contract\\s+)?year)\\b');
+
+    // A multi-year deal's lines against its ARR, where the gap is the order form's layout
+    // and not a misread: each contract year priced on its own lines (TD: "Contract Year 1"
+    // and "Contract Year 2", so the lines come to more than one year, up to the term's
+    // years times the ARR), or lines for contract year 1 alone under a terminal ARR.
+    // Null when neither explains it. Reads only the term in months from the row.
+    private static String multiYearLinesNote(Order_Form_Extraction__c row, List<OrderFormLines.Line> lines,
+                                             Decimal lineTotal, Decimal expected, Boolean againstIncrement,
+                                             Derivations d) {
+        Decimal months = row.Contract_Length_Months__c;
+        if (months == null || months <= 12 || expected == null || expected <= 0) return null;
+        String what = againstIncrement ? 'its incremental ARR' : 'the ARR';
+        if (lineTotal > expected) {
+            Decimal years = (months / 12).round(System.RoundingMode.CEILING);
+            if (lineTotal > expected * years * 1.01) return null;
+            Boolean perYear = false;
+            for (OrderFormLines.Line l : lines) {
+                if (l.recurring != true) continue;
+                String text = (l.label == null ? '' : l.label) + ' ' + (l.quote == null ? '' : l.quote);
+                if (LATER_YEAR.matcher(text).find()) { perYear = true; break; }
+            }
+            if (!perYear) return null;
+            return 'The lines add up to ' + lineTotal + ': the order form prices each contract year on its own '
+                + 'lines. ' + what.capitalize() + ' is the last year\'s run rate, ' + expected + '.';
+        }
+        if (!againstIncrement && d.yearOneFees != null && near(lineTotal, d.yearOneFees, 0.01)) {
+            return 'The lines add up to ' + lineTotal + ' a year, contract year 1; ' + what
+                + ' is the terminal run rate, ' + expected + '.';
+        }
+        return null;
     }
 
     /**
@@ -2141,16 +2203,19 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         // annualised commitment is added. A figure that may already include it is left as
         // stated; checkStatedSplit and the review flag one that does not add up.
         String commitNote = null;
+        String commitDoubt = null;
         Boolean commitInIncrement = false;
         Decimal commitAnnual = (row.Credit_Commit_Fee__c != null && row.Credit_Commit_Fee__c > 0)
             ? row.Credit_Commit_Fee__c
             : OrderFormLines.annualFor(lines, new Set<String>{ 'Paid Credits' });
+        fillHostingFee(row, extracted, lines, basis, commitAnnual, d);
+        Decimal hostingAnnual = row.Platform_Connection_Fee__c != null
+            ? annualiseFee(row.Platform_Connection_Fee__c, basis, months)
+            : OrderFormLines.annualFor(lines, new Set<String>{ 'Hosting' });
+        Decimal otherAnnual = OrderFormLines.annualFor(lines, OrderFormLines.OTHER_RECURRING);
         if (commitAnnual != null && commitAnnual > 0) {
-            Decimal hosting = row.Platform_Connection_Fee__c != null
-                ? annualiseFee(row.Platform_Connection_Fee__c, basis, months)
-                : OrderFormLines.annualFor(lines, new Set<String>{ 'Hosting' });
-            Decimal withoutCommit = nz(annualiseFee(row.License_Fees__c, basis, months)) + nz(hosting)
-                + nz(OrderFormLines.annualFor(lines, OrderFormLines.OTHER_RECURRING));
+            Decimal withoutCommit = nz(annualiseFee(row.License_Fees__c, basis, months)) + nz(hostingAnnual)
+                + nz(otherAnnual);
             Decimal lineTotal = OrderFormLines.recurringAnnual(lines);
             Decimal creditLines = OrderFormLines.annualFor(lines, new Set<String>{ 'Paid Credits' });
             Boolean linesPriceCredits = creditLines != null && creditLines > 0;
@@ -2160,7 +2225,17 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             Decimal feesAlone = totalAnnual;
             Decimal feesWithCommit = (totalAnnual == null && incAnnual != null) ? null
                 : withCommitCounted(totalAnnual, commitAnnual, withoutCommit, lineTotal, linesPriceCredits, ownPaper);
-            if (feesWithCommit != null) {
+            // The cross-check on a term of a year or less: over the term, the total
+            // contract value comes to the fees with the commitment (Oppenheimer: $901,575
+            // over 9.5 months = $1,138,831.58 a year). Where it comes to the fees alone,
+            // the commitment is not charged on top of them, and the ARR is left as stated.
+            if (feesWithCommit != null && feesAlone != null && row.Is_Amendment__c != true
+                    && tcvPerYearIs(row, months, feesAlone) && !tcvPerYearIs(row, months, feesWithCommit)) {
+                commitDoubt = 'Credit commitment ' + commitAnnual + ' a year not added: the total contract value '
+                    + row.Total_Contract_Value__c + ' over ' + months + ' months comes to the recurring fees '
+                    + feesAlone + ' a year without it - verify whether the commitment is charged on top.';
+                feesWithCommit = null;
+            } else if (feesWithCommit != null) {
                 totalAnnual = feesWithCommit;
             } else if (isAmend) {
                 feesAlone = incAnnual;
@@ -2185,20 +2260,49 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         // A multi-year deal's ARR is its terminal ARR: the recurring fees in force in its last
         // phase (Raheel, 15 Dec 2026). TD's CIB order form: year one $1,571,900 platform +
         // $2,488,800 credits + $100,000 hosting = $4,160,700; from December 30, 2027 $1,634,776 +
-        // $2,928,000 + hosting = $4,662,776. Year one plus each step-up the paper's phases
-        // (Ramp_Schedule) state; fees that do not change (hosting) carry through.
+        // $2,928,000 + hosting = $4,662,776. The stated fees are first placed against the
+        // paper's phases (Ramp_Schedule): year one gains each step-up the phases state, and
+        // fees that do not change (hosting) carry through; a total that is already the last
+        // phase is left; one that adds every contract year together (Truist: $900,742.50 +
+        // $1,116,000 given as "TOTAL $2,017,942.50") becomes the last year's fees. A total
+        // that fits none of these is left as stated and marked.
         String terminalNote = null;
+        String terminalDoubt = null;
         if (totalAnnual != null && isMultiYear(row)) {
-            List<String> steps = new List<String>();
-            Decimal stepUp = rampStepUp(row.Ramp_Schedule__c, row.Contract_Start_Date__c,
-                annualiseFee(row.License_Fees__c, basis, months), commitAnnual, steps);
-            if (stepUp != null) {
-                Decimal yearOne = totalAnnual;
-                totalAnnual = totalAnnual + stepUp;
-                terminalNote = 'Terminal ARR (a multi-year deal: the fees in force in its last phase): year one '
-                    + yearOne + ' + ' + String.join(steps, ' + ') + ' = ' + totalAnnual + ' per year.';
+            RampRead ramp = readRamp(row.Ramp_Schedule__c, row.Contract_Start_Date__c,
+                annualiseFee(row.License_Fees__c, basis, months), commitAnnual);
+            if (ramp != null && ramp.stepUp != null) {
+                TerminalRead t = terminalFrom(totalAnnual, ramp, nz(hostingAnnual) + nz(otherAnnual));
+                String fromWhen = ramp.fromDate == null ? '' : ' from ' + ramp.fromDate;
+                String steps = String.join(ramp.how, '; ');
+                if (t == null) {
+                    terminalDoubt = 'Multi-year: the paper\'s phases state ' + ramp.startSum + ' a year at the start and '
+                        + ramp.endSum + fromWhen + ', but the stated fees ' + totalAnnual
+                        + ' match neither - terminal ARR not derived; verify.';
+                } else {
+                    if (t.reading == 'start') {
+                        terminalNote = 'Terminal ARR: the terminal run rate' + fromWhen + ' is ' + t.arr
+                            + ' per year; contract year 1 is ' + t.yearOne + ' (' + steps + ').';
+                    } else if (t.reading == 'end') {
+                        terminalNote = 'Terminal ARR: the stated fees ' + totalAnnual + ' are already the terminal run rate'
+                            + fromWhen + '; contract year 1 is ' + t.yearOne + ' (' + steps + ').';
+                    } else {
+                        terminalNote = 'Terminal ARR: the stated fees ' + totalAnnual + ' are '
+                            + (t.reading == 'term' ? 'every contract year added together' : 'the contract years\' average')
+                            + '; the terminal run rate' + fromWhen + ' is ' + t.arr + ' per year; contract year 1 is '
+                            + t.yearOne + ' (' + steps + ').';
+                    }
+                    d.yearOneFees = t.yearOne;
+                    totalAnnual = t.arr;
+                }
             }
         }
+        // Why the ARR is what it is, for the evidence: the last rule applied, then any doubt.
+        String ruleNote = terminalNote != null
+            ? (commitNote != null && !commitInIncrement ? commitNote + ' ' : '') + terminalNote
+            : (commitNote != null && !commitInIncrement ? commitNote : null);
+        String doubtNote = commitDoubt == null ? terminalDoubt
+            : (terminalDoubt == null ? commitDoubt : commitDoubt + ' ' + terminalDoubt);
 
         Contract gov = isAmend ? loadGoverningContract(parentOpp) : null;
 
@@ -2217,16 +2321,14 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         }
         if (!isAmend) {
             row.Annual_Recurring_Revenue__c = totalAnnual;
-            if (totalAnnual != null && (totalHow != null || scaled)) {
-                d.mark('Annual_Recurring_Revenue', (totalHow != null ? totalHow : String.valueOf(totalStated))
-                    + termNote + ' = ' + totalAnnual + ' per year.');
-            }
-            if (totalAnnual != null && commitNote != null && !commitInIncrement) {
-                d.mark('Annual_Recurring_Revenue', commitNote);
-            }
-            if (totalAnnual != null && terminalNote != null) {
-                d.mark('Annual_Recurring_Revenue',
-                    (commitNote != null && !commitInIncrement ? commitNote + ' ' : '') + terminalNote);
+            if (totalAnnual != null) {
+                String why = ruleNote;
+                if (why == null && (totalHow != null || scaled)) {
+                    why = (totalHow != null ? totalHow : String.valueOf(totalStated)) + termNote + ' = ' + totalAnnual
+                        + ' per year.';
+                }
+                if (doubtNote != null) why = (why == null ? '' : why + ' ') + doubtNote;
+                if (why != null) d.mark('Annual_Recurring_Revenue', why);
             }
             computeIncrementalARR(row, parentOpp, d);
         } else {
@@ -2234,6 +2336,8 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                 row.Seat_Licenses__c, row.Credits_Purchased__c);
             Decimal baseArr = base.arr;
             String baseSrc = base.arrSource;
+            Boolean restatesContract = false;   // the increment is the stated total minus the prior position
+            Boolean standsAlone = false;        // an order form of its own with no prior position
             Decimal inc = incAnnual;
             if (inc != null && isDownsell && inc > 0) inc = -inc;
             if (inc != null && (scaled || incHow != null)) {
@@ -2255,19 +2359,33 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             if (totalAnnual != null) {
                 row.Resulting_ARR__c = totalAnnual;
                 row.Annual_Recurring_Revenue__c = totalAnnual;
-                if (totalHow != null || scaled) {
-                    d.mark('Resulting_ARR', (totalHow != null ? totalHow : String.valueOf(totalStated))
-                        + termNote + ' = ' + totalAnnual + ' per year.');
+                String why = ruleNote;
+                if (why == null && (totalHow != null || scaled)) {
+                    why = (totalHow != null ? totalHow : String.valueOf(totalStated)) + termNote + ' = ' + totalAnnual
+                        + ' per year.';
                 }
-                if (commitNote != null && !commitInIncrement) d.mark('Resulting_ARR', commitNote);
-                if (terminalNote != null) {
-                    d.mark('Resulting_ARR', (commitNote != null && !commitInIncrement ? commitNote + ' ' : '') + terminalNote);
-                }
+                if (doubtNote != null) why = (why == null ? '' : why + ' ') + doubtNote;
+                if (why != null) d.mark('Resulting_ARR', why);
+                // The rule that moved the ARR off the stated fees is shown on the ARR too.
+                if (ruleNote != null || doubtNote != null) d.mark('Annual_Recurring_Revenue', why);
                 if (inc == null && baseArr != null) {
                     inc = totalAnnual - baseArr;
                     row.Base_ARR__c = baseArr;
+                    restatesContract = true;
                     d.mark('Incremental_ARR', 'Paper restates contract ARR ' + totalAnnual + '; minus '
                         + baseSrc + ' ' + baseArr + ' = ' + inc + '.');
+                } else if (inc == null && isUpsell && row.Is_Amendment__c != true
+                        && row.Model_Type__c == 'New Business') {
+                    // Oppenheimer IBD: a full order form for a new group (230 users beside the
+                    // 56-seat Equity Research contract), closed on an Upsell opportunity. The
+                    // paper reads as new business and the deal has no prior position - no base
+                    // opportunity, no earlier paper on its contract - so all of it is the increase.
+                    inc = totalAnnual;
+                    standsAlone = true;
+                    d.mark('Incremental_ARR', OWN_ORDER_FORM + ': the paper reads as New Business and no prior '
+                        + 'position was found for the deal (no base opportunity, no earlier paper on its contract), '
+                        + 'so all of its ARR ' + totalAnnual + ' is the increase. If it adds to a contract the account '
+                        + 'already holds, set the Base Opportunity and re-extract.');
                 }
             } else if (inc != null && baseArr != null) {
                 row.Base_ARR__c = baseArr;
@@ -2298,7 +2416,24 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                     seatsWhy = ' (the paper gave ' + totalSeats + ' as both the total and the change)';
                 }
             }
-            if (isUpsell && added == null && totalSeats != null && baseSeats != null && totalSeats < baseSeats) {
+            if (isUpsell && restatesContract && row.Is_Amendment__c != true && added == null && totalSeats != null
+                    && baseSeats != null && totalSeats < baseSeats) {
+                // William Blair: a paper that restates the contract ($3.53M against $1M before)
+                // at 900 users where the prior paper had 1,000. Its seat count is the
+                // contract's total like its fees - not 900 more on top (1,900).
+                row.Resulting_Seats__c = totalSeats;
+                if (base.seatsFromPaper) {
+                    row.Seats_Added__c = 0;
+                    d.mark('Seats_Added', RESTATES_SEATS + ' ' + totalSeats + ' seats, as it restates its ARR ('
+                        + base.seatsSource + ' ' + baseSeats + '): they are the contract\'s total, not seats added '
+                        + 'on top - none are added.');
+                } else {
+                    // Raymond James: the live Contract's 810 already counted this deal's 750.
+                    d.mark('Resulting_Seats', RESTATES_SEATS + ' ' + totalSeats + ' seats, as it restates its ARR. '
+                        + base.seatsSource + ' ' + baseSeats + ' may already count this deal, so the seats added '
+                        + 'are not derived.');
+                }
+            } else if (isUpsell && added == null && totalSeats != null && baseSeats != null && totalSeats < baseSeats) {
                 // A new schedule's own seat count, not the contract's total.
                 row.Seats_Added__c = totalSeats;
                 row.Resulting_Seats__c = baseSeats + totalSeats;
@@ -2317,6 +2452,11 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                 row.Resulting_Seats__c = baseSeats + added;
                 d.mark('Resulting_Seats', base.seatsSource + ' ' + baseSeats + ' + ' + added
                     + ' added = ' + row.Resulting_Seats__c + '.');
+            }
+            if (standsAlone && row.Seats_Added__c == null && baseSeats == null && totalSeats != null && totalSeats > 0) {
+                row.Seats_Added__c = totalSeats;
+                d.mark('Seats_Added', 'An order form of its own with no prior position: its ' + totalSeats
+                    + ' seats are all added.');
             }
             // Seat_Licenses is the seat count on this paper: for one that lists only
             // the users it adds, that number (Resulting_Seats holds the total).
@@ -2518,16 +2658,27 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         return false;
     }
 
+    // What the paper's phases (Ramp_Schedule) say about the fees a year - the platform fee
+    // and the credit commitment, each where both ends are known.
+    @TestVisible
+    private class RampRead {
+        public Decimal startSum = 0;     // in force at the start
+        public Decimal endSum = 0;       // in force in the last phase
+        public Decimal stepUp;           // endSum - startSum; null when the fees do not change
+        public Decimal phaseTotal = 0;   // every phase that states a fee, added together
+        public Integer feePhases = 0;
+        public String fromDate;          // when the last change takes effect
+        public List<String> how = new List<String>();   // one line per fee that changes
+    }
+
     /**
-     * The change from year one to the last phase the paper states (Ramp_Schedule), a
-     * year: the platform fee and the credit commitment, each where both ends are known.
-     * Year one is the phase in force at the start (within a month of it), else the
-     * licence fee / commitment given. Null when the fees do not change. Adds one line per
-     * change to how.
+     * The paper's phases read into a RampRead. Year one is the phase in force at the
+     * start (within a month of it), else the licence fee / commitment given; the end is
+     * the last later phase that states a fee. A phase that states one fee carries the
+     * other forward. Null without at least two phases.
      */
     @TestVisible
-    private static Decimal rampStepUp(String rampJson, Date start, Decimal yearOnePlatform, Decimal yearOneCredit,
-                                      List<String> how) {
+    private static RampRead readRamp(String rampJson, Date start, Decimal yearOnePlatform, Decimal yearOneCredit) {
         if (String.isBlank(rampJson)) return null;
         List<Object> raw;
         try {
@@ -2550,8 +2701,11 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         keys.sort();
         Date opening = start;
         if (opening == null && !keys.isEmpty()) opening = parseDate((String) byKey.get(keys[0]).get('effective_date'));
+        RampRead r = new RampRead();
         Decimal startPlatform = yearOnePlatform;
         Decimal startCredit = yearOneCredit;
+        Decimal lastPlatform = yearOnePlatform;
+        Decimal lastCredit = yearOneCredit;
         Decimal endPlatform;
         Decimal endCredit;
         String endPlatformFrom;
@@ -2562,6 +2716,12 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             Date d = parseDate(effective);
             Decimal platform = toDecimal(step.get('platform_fee_annual'));
             Decimal credit = toDecimal(step.get('credit_commit_annual'));
+            if (platform != null) lastPlatform = platform;
+            if (credit != null) lastCredit = credit;
+            if (platform != null || credit != null) {
+                r.feePhases++;
+                r.phaseTotal += nz(lastPlatform) + nz(lastCredit);
+            }
             if (d == null || opening == null || d <= opening.addDays(31)) {
                 if (platform != null) startPlatform = platform;
                 if (credit != null) startCredit = credit;
@@ -2573,13 +2733,142 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         Decimal up = 0;
         if (endPlatform != null && startPlatform != null && endPlatform != startPlatform) {
             up += endPlatform - startPlatform;
-            how.add('platform fee ' + startPlatform + ' -> ' + endPlatform + ' from ' + endPlatformFrom);
+            r.how.add('platform fee ' + startPlatform + ' -> ' + endPlatform + ' from ' + endPlatformFrom);
+            r.fromDate = endPlatformFrom;
         }
         if (endCredit != null && startCredit != null && endCredit != startCredit) {
             up += endCredit - startCredit;
-            how.add('credit commitment ' + startCredit + ' -> ' + endCredit + ' from ' + endCreditFrom);
+            r.how.add('credit commitment ' + startCredit + ' -> ' + endCredit + ' from ' + endCreditFrom);
+            if (r.fromDate == null || (endCreditFrom != null && endCreditFrom.compareTo(r.fromDate) > 0)) {
+                r.fromDate = endCreditFrom;
+            }
         }
-        return up == 0 ? null : up;
+        r.startSum = nz(startPlatform) + nz(startCredit);
+        r.endSum = r.startSum + up;
+        r.stepUp = up == 0 ? null : up;
+        return r;
+    }
+
+    /**
+     * The change from year one to the last phase the paper states (readRamp), a year.
+     * Null when the fees do not change. Adds one line per change to how.
+     */
+    @TestVisible
+    private static Decimal rampStepUp(String rampJson, Date start, Decimal yearOnePlatform, Decimal yearOneCredit,
+                                      List<String> how) {
+        RampRead r = readRamp(rampJson, start, yearOnePlatform, yearOneCredit);
+        if (r == null || r.stepUp == null) return null;
+        how.addAll(r.how);
+        return r.stepUp;
+    }
+
+    // A multi-year paper's stated fees placed against its phases: the terminal ARR they
+    // lead to, contract year 1, and how the stated figure was read.
+    @TestVisible
+    private class TerminalRead {
+        public String reading;   // 'start', 'end', 'term' or 'mean'
+        public Decimal arr;
+        public Decimal yearOne;
+        TerminalRead(String reading, Decimal arr, Decimal yearOne) {
+            this.reading = reading;
+            this.arr = arr;
+            this.yearOne = yearOne;
+        }
+    }
+
+    /**
+     * Which year the stated fees are, by the phases (fixed = the hosting and other
+     * recurring fees, which do not change and may or may not be in the stated figure):
+     *  - 'start': contract year 1 - the step-up is added (TD);
+     *  - 'end':   already the last phase's run rate - left as stated;
+     *  - 'term':  every contract year added together - the last year's fees (Truist);
+     *  - 'mean':  the contract years' average - the last year's fees.
+     * A figure between year one and the last phase carries a fee the phases do not list
+     * and is read as year one. Null when it fits none of these, or fits both ends.
+     */
+    @TestVisible
+    private static TerminalRead terminalFrom(Decimal stated, RampRead ramp, Decimal fixed) {
+        if (stated == null || ramp == null || ramp.stepUp == null) return null;
+        Decimal share = 0.005;
+        Decimal extra = fixed == null ? 0 : fixed;
+        Boolean atStart = near(stated, ramp.startSum, share) || near(stated, ramp.startSum + extra, share);
+        Boolean atEnd = near(stated, ramp.endSum, share) || near(stated, ramp.endSum + extra, share);
+        if (atStart && atEnd) {
+            // The step is within the tolerance (nothing to add), or it equals the fixed
+            // fees and the two readings cannot be told apart.
+            if (ramp.stepUp.abs() <= Math.max((Decimal) 1, stated.abs() * share)) {
+                return new TerminalRead('end', stated, stated - ramp.stepUp);
+            }
+            return null;
+        }
+        if (atStart) return new TerminalRead('start', stated + ramp.stepUp, stated);
+        if (atEnd) return new TerminalRead('end', stated, stated - ramp.stepUp);
+        if (ramp.feePhases >= 2) {
+            if (near(stated, ramp.phaseTotal, share)) return new TerminalRead('term', ramp.endSum, ramp.startSum);
+            if (near(stated, ramp.phaseTotal + extra * ramp.feePhases, share)) {
+                return new TerminalRead('term', ramp.endSum + extra, ramp.startSum + extra);
+            }
+            Decimal mean = ramp.phaseTotal.divide(ramp.feePhases, 2, RoundingMode.HALF_UP);
+            if (near(stated, mean, share)) return new TerminalRead('mean', ramp.endSum, ramp.startSum);
+            if (near(stated, mean + extra, share)) {
+                return new TerminalRead('mean', ramp.endSum + extra, ramp.startSum + extra);
+            }
+        }
+        if (stated > Math.min(ramp.startSum, ramp.endSum) && stated < Math.max(ramp.startSum, ramp.endSum)) {
+            return new TerminalRead('start', stated + ramp.stepUp, stated);
+        }
+        return null;
+    }
+
+    // Does the total contract value, over a term of a year or less, come to this figure a
+    // year (within 2%)? One-time service fees are tried both inside the value and out.
+    @TestVisible
+    private static Boolean tcvPerYearIs(Order_Form_Extraction__c row, Decimal months, Decimal figure) {
+        Decimal tcv = row.Total_Contract_Value__c;
+        if (figure == null || tcv == null || tcv <= 0 || months == null || months <= 0 || months > 12) return false;
+        if (near((tcv * 12).divide(months, 2, RoundingMode.HALF_UP), figure, 0.02)) return true;
+        Decimal services = row.Professional_Service_Fees__c;
+        return services != null && services > 0 && services < tcv
+            && near(((tcv - services) * 12).divide(months, 2, RoundingMode.HALF_UP), figure, 0.02);
+    }
+
+    // TD, Oppenheimer Equity Research: "Hosting Fee: USD $100,000.00 per Contract Year" is
+    // in the stated recurring fees and was read as a line, but not as the hosting fee, so
+    // the split came up short. Filled only where it reconciles: the stated fees, less the
+    // licence fee, the credit commitment and the other recurring lines, leave exactly the
+    // hosting line (so hosting priced per contract year on several lines is not doubled) -
+    // or, with no hosting line read, a remainder the stated fees' own quote names as
+    // hosting (Raymond James: "Single-Tenant Hosting Fee $30,000.00").
+    @TestVisible
+    private static void fillHostingFee(Order_Form_Extraction__c row, Map<String, Object> extracted,
+                                       List<OrderFormLines.Line> lines, String basis, Decimal commitAnnual,
+                                       Derivations d) {
+        if (row.Platform_Connection_Fee__c != null || (basis != null && basis != 'Annual')) return;
+        Decimal stated = toDecimal(extracted.get('Recurring_Fees_Stated'));
+        if (stated == null) return;
+        Decimal others = nz(OrderFormLines.annualFor(lines, OrderFormLines.OTHER_RECURRING));
+        Decimal rest = stated - nz(row.License_Fees__c) - nz(commitAnnual) - others;
+        if (rest <= 1) return;
+        String sum = stated + (row.License_Fees__c == null ? '' : ' - licence ' + row.License_Fees__c)
+            + (commitAnnual == null ? '' : ' - credit commitment ' + commitAnnual)
+            + (others == 0 ? '' : ' - other lines (Arvo, data) ' + others) + ' = ' + rest;
+        Decimal hostLine = OrderFormLines.annualFor(lines, new Set<String>{ 'Hosting' });
+        if (hostLine != null && hostLine > 0) {
+            if ((rest - hostLine).abs() > 1) return;
+            row.Platform_Connection_Fee__c = hostLine;
+            d.mark('Platform_Connection_Fee', 'Not read on its own; the order form\'s hosting line is ' + hostLine
+                + ' a year and the stated recurring fees include it: ' + sum + '.');
+            return;
+        }
+        if (row.License_Fees__c == null || commitAnnual == null) return;
+        String quote = evidenceQuote(extracted, 'Recurring_Fees_Stated');
+        String said = quote == null ? '' : quote.toLowerCase();
+        if (said.contains('hosting') || said.contains('single-tenant') || said.contains('single tenant')
+                || said.contains('platform connection')) {
+            row.Platform_Connection_Fee__c = rest;
+            d.mark('Platform_Connection_Fee', 'Not read on its own; the stated recurring fees quote a hosting fee: '
+                + sum + '.');
+        }
     }
 
     // A year's recurring figure with the credit commitment counted (credit commitments are
@@ -2642,10 +2931,23 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             ? parentOpp.Base_Opportunity__r.ContractId : parentOpp.ContractId;
         if (cid == null) return null;
         List<Contract> cs = [
-            SELECT Id, ContractNumber, EndDate, ARR__c, Seat_Licenses__c, Total_Credits_Purchased__c
+            SELECT Id, ContractNumber, CreatedDate, EndDate, ARR__c, Seat_Licenses__c, Total_Credits_Purchased__c
             FROM Contract WHERE Id = :cid LIMIT 1
         ];
         return cs.isEmpty() ? null : cs[0];
+    }
+
+    // Oppenheimer IBD: an upsell closed on an order form of its own gets a NEW contract,
+    // whose ARR__c and seats are this deal's own figures as booked - not a position
+    // before it (its "prior ARR" of 1,063,307 left an increment of 75,524.58). The
+    // opportunity's own contract is a prior position only when it was there before the
+    // opportunity was, or holds another won deal.
+    @TestVisible
+    private static Boolean isDealsOwnContract(Opportunity parentOpp, Contract gov) {
+        if (parentOpp == null || gov == null || parentOpp.ContractId != gov.Id) return false;
+        if (parentOpp.Base_Opportunity__r != null && parentOpp.Base_Opportunity__r.ContractId == gov.Id) return false;
+        if (gov.CreatedDate == null || parentOpp.CreatedDate == null || gov.CreatedDate <= parentOpp.CreatedDate) return false;
+        return [SELECT COUNT() FROM Opportunity WHERE ContractId = :gov.Id AND Id != :parentOpp.Id AND IsWon = true] == 0;
     }
 
     // The governing contract's position BEFORE this amendment. Live Contract
@@ -2657,13 +2959,16 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
     //     deal's own rows. ARR / seats = the most recent prior figure; credits = the
     //     same signed running sum the applier keeps.
     //  2. Otherwise the live Contract ARR / seats - unless the value already equals
-    //     the total this paper states (it already includes this deal).
+    //     the total this paper states (it already includes this deal), or the
+    //     contract is the deal's own new one (isDealsOwnContract).
     //  3. ARR only: the base opportunity's ARR.
+    // A re-derivation pins the ARR to the one the extraction was saved against (pinnedPrior).
     private class Baseline {
         Decimal arr;
         String arrSource;
         Decimal seats;
         String seatsSource;
+        Boolean seatsFromPaper = false;   // from a prior paper, not the live Contract
         Decimal credits;
         String creditsSource;
     }
@@ -2714,6 +3019,7 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                 if (b.seats == null && seats != null) {
                     b.seats = seats;
                     b.seatsSource = what + ' seats';
+                    b.seatsFromPaper = true;
                 }
                 Decimal contribution = (AMEND_TYPES.contains(t) && p.Credits_Added__c != null)
                     ? p.Credits_Added__c
@@ -2727,18 +3033,24 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         }
 
         String govName = (gov == null) ? null : 'governing Contract ' + gov.ContractNumber;
-        if (b.arr == null && gov != null && gov.ARR__c != null && gov.ARR__c != statedArr) {
-            b.arr = gov.ARR__c;
-            b.arrSource = govName + ' ARR__c';
+        Boolean liveIsPrior = gov != null && !isDealsOwnContract(parentOpp, gov);
+        if (pinnedPrior != null) {
+            b.arr = pinnedPrior.arr;
+            b.arrSource = PINNED_SOURCE;
+        } else {
+            if (b.arr == null && liveIsPrior && gov.ARR__c != null && gov.ARR__c != statedArr) {
+                b.arr = gov.ARR__c;
+                b.arrSource = govName + ' ARR__c';
+            }
+            if (b.arr == null && parentOpp != null && parentOpp.Base_Opportunity__r != null
+                    && parentOpp.Base_Opportunity__r.Annual_Recurring_Revenue__c != null) {
+                b.arr = parentOpp.Base_Opportunity__r.Annual_Recurring_Revenue__c;
+                b.arrSource = 'base opportunity ARR';
+            }
         }
-        if (b.seats == null && gov != null && gov.Seat_Licenses__c != null && gov.Seat_Licenses__c != statedSeats) {
+        if (b.seats == null && liveIsPrior && gov.Seat_Licenses__c != null && gov.Seat_Licenses__c != statedSeats) {
             b.seats = gov.Seat_Licenses__c;
             b.seatsSource = govName + ' Seat_Licenses__c';
-        }
-        if (b.arr == null && parentOpp != null && parentOpp.Base_Opportunity__r != null
-                && parentOpp.Base_Opportunity__r.Annual_Recurring_Revenue__c != null) {
-            b.arr = parentOpp.Base_Opportunity__r.Annual_Recurring_Revenue__c;
-            b.arrSource = 'base opportunity ARR';
         }
         return b;
     }
@@ -2793,10 +3105,10 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         if (totalARR == null) return;
         if (row.Type__c != 'Renewal') {
             if (parentOpp != null && AMEND_TYPES.contains(parentOpp.Type)) {
-                // Oppenheimer: a full order form on an Upsell opportunity, read as New
-                // Business. Its ARR is the account's whole position after the deal; the
-                // increase is that minus the account's prior position, which the paper
-                // does not give - so it is left blank, never set to the total.
+                // A paper that keeps its own reading (a Pilot) on an Upsell / Downsell /
+                // Restructure opportunity - every other reading takes the opportunity's
+                // Type and is priced as an amendment. Its ARR is not known to be the
+                // increase, so the increment is left blank, never set to the total.
                 d.mark('Incremental_ARR', 'Not set: the opportunity is ' + parentOpp.Type + ' and this paper\'s ARR '
                     + totalARR + ' is the whole position after it, not the increase.');
                 return;
@@ -2804,9 +3116,14 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             row.Incremental_ARR__c = totalARR;
             return;
         }
-        BaseValue b = (parentOpp != null && parentOpp.Expected_Renewal__c != null && parentOpp.Expected_Renewal__c > 0)
-            ? new BaseValue(parentOpp.Expected_Renewal__c, 'the opportunity\'s Expected Renewal')
-            : resolveBaseArr(parentOpp, totalARR);
+        BaseValue b;
+        if (pinnedPrior != null && pinnedPrior.arr != null) {
+            b = new BaseValue(pinnedPrior.arr, PINNED_SOURCE);
+        } else {
+            b = (parentOpp != null && parentOpp.Expected_Renewal__c != null && parentOpp.Expected_Renewal__c > 0)
+                ? new BaseValue(parentOpp.Expected_Renewal__c, 'the opportunity\'s Expected Renewal')
+                : resolveBaseArr(parentOpp, totalARR);
+        }
         if (b.value == null) return;
         row.Base_ARR__c = b.value;
         row.Incremental_ARR__c = totalARR - b.value;
@@ -2972,6 +3289,8 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         Boolean touched = false;
         // Set when computeEconomics added a credit commitment the stated total left out.
         public Boolean commitAddedToArr = false;
+        // Contract year 1's fees, where the ARR is a multi-year deal's terminal run rate.
+        public Decimal yearOneFees;
 
         public Derivations(Object rawEvidence) {
             if (rawEvidence instanceof Map<String, Object>) {
@@ -3158,10 +3477,15 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         // added to the ARR (computeEconomics) - not a misread.
         if (d.commitAddedToArr && (parts - row.Credit_Commit_Fee__c - stated).abs() <= 1) return;
         if ((parts - stated).abs() > 1) {
+            // Above the parts: a fee the stated figure counts that was read into none of them
+            // (a hosting fee with no line). Below: a part that is too large.
+            Decimal over = stated - parts;
             d.mark('Credit_Commit_Fee', 'License fees ' + row.License_Fees__c + ' + credit commit ' + row.Credit_Commit_Fee__c
                 + ' + hosting ' + nz(row.Platform_Connection_Fee__c) + (others == 0 ? '' : ' + other lines ' + others)
-                + ' = ' + parts + ' does not equal the stated recurring fees '
-                + stated + '; one component is misread - verify before booking the split.');
+                + ' = ' + parts + ' does not equal the stated recurring fees ' + stated
+                + (over > 0 ? ': the stated fees exceed the itemization by ' + over + ', so a fee is missing from the parts'
+                            : '; one component is misread')
+                + ' - verify before booking the split.');
         }
     }
 

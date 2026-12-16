@@ -8,7 +8,9 @@
  *  - the renewal's incremental ARR = what the renewal opportunity booked minus
  *    the renewal base (Base_ARR__c: Expected Renewal, else the prior ARR);
  *  - an upsell whose own paper states no increment gets the rest of the renewal
- *    paper's growth (paper total minus what the renewal booked).
+ *    paper's growth (paper total minus what the renewal booked). An increment the
+ *    extractor defaulted to the paper's whole ARR (an order form of its own with
+ *    no prior position, OrderFormExtractionJob.OWN_ORDER_FORM) is not a stated one.
  * An upsell that states its own increment keeps it. Nothing changes when the
  * renewal paper comes to no more than the renewal booked (separate papers).
  * Every change is marked derived in the evidence, and re-running is idempotent.
@@ -94,7 +96,9 @@ public with sharing class RenewalUpsellSplit {
                 Decimal stated = 0;
                 for (Order_Form_Extraction__c up : companions) {
                     Boolean ours = up.Derived_Fields__c != null && up.Derived_Fields__c.contains(MARK);
-                    if (ours || up.Incremental_ARR__c == null || up.Incremental_ARR__c == 0) open.add(up);
+                    Boolean defaulted = up.Extract_Evidence__c != null
+                        && up.Extract_Evidence__c.contains(OrderFormExtractionJob.OWN_ORDER_FORM);
+                    if (ours || defaulted || up.Incremental_ARR__c == null || up.Incremental_ARR__c == 0) open.add(up);
                     else stated += up.Incremental_ARR__c;
                 }
                 if (open.size() == 1) {

@@ -356,11 +356,17 @@ public with sharing class OrderFormValidator {
         Decimal months = row.Contract_Length_Months__c;
         if (tcv == null || arr == null || months == null || months <= 0 || arr <= 0) return out;
         Decimal expected = arr * months / 12 + nz(row.Professional_Service_Fees__c);
-        if ((tcv - expected).abs() > expected * 0.10) {
+        // A multi-year deal's ARR is its terminal run rate, so a ramp's earlier years bring
+        // the term's total below ARR x years. Only a TCV well under that (one year's fees
+        // given for the whole term) or over it is flagged.
+        Boolean multiYear = months > 12;
+        Decimal lowest = expected * (multiYear ? 0.60 : 0.90);
+        if (tcv > expected * 1.10 || tcv < lowest) {
             out.add(warning(S_CALCULATION, 'Total_Contract_Value', null, 'TCV ' + fmt(tcv) + ' is not the committed fees over '
                 + 'the term: ARR ' + fmt(arr) + ' x ' + fmt(months) + ' months / 12'
                 + (row.Professional_Service_Fees__c == null ? '' : ' + services ' + fmt(row.Professional_Service_Fees__c))
-                + ' = ' + fmt(expected.setScale(2, RoundingMode.HALF_UP)) + '.'));
+                + ' = ' + fmt(expected.setScale(2, RoundingMode.HALF_UP))
+                + (multiYear ? ' (the ARR is the last year\'s run rate)' : '') + '.'));
         }
         return out;
     }
