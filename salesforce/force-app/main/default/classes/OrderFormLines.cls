@@ -14,7 +14,9 @@
  * End_Date__c) and where those dates come from (Dates_From__c): the line's own
  * dates when the order form gives it a period inside the term (a ramp, a
  * contract year), else the contract year its wording names, else the contract
- * term - spanOf().
+ * term - spanOf(). The period is when the customer HAS the line (access), not
+ * when it is billed: TD's 492 users with "complimentary access for first 3
+ * months" run from the contract start, though their fee is for nine months.
  */
 public with sharing class OrderFormLines {
 
