@@ -194,7 +194,8 @@ public with sharing class OrderFormLines {
      */
     public static List<String> alignWith(List<Line> lines, Order_Form_Extraction__c row, Decimal termMonths) {
         List<String> notes = new List<String>();
-        // A meeting assistant line read as "Other" (stored before the name was known) is Arvo.
+        // A meeting assistant line read as "Other" (stored before the name was known) is Arvo;
+        // complimentary credits read as "Included Credits" are free credits.
         for (Line l : lines) {
             if (l.product == 'Other' && namesArvo(l.label)) {
                 l.product = 'Arvo Seats';
@@ -202,6 +203,11 @@ public with sharing class OrderFormLines {
                 annualise(l, termMonths);
                 notes.add('Line ' + l.lineNo + ' ("' + l.label + '") is Rogo\'s meeting assistant (Arvo / Rogo Notes), '
                     + 'not Other.');
+            }
+            if (l.product == 'Included Credits' && namesFreeCredits(l.label)) {
+                l.product = 'Free Credits';
+                notes.add('Line ' + l.lineNo + ' ("' + l.label + '") is complimentary credits, not credits that come '
+                    + 'with the seats.');
             }
         }
         Boolean amend = AMEND_TYPES.contains(row.Type__c);
@@ -525,6 +531,18 @@ public with sharing class OrderFormLines {
         return label != null && ARVO_NAME.matcher(label).find();
     }
 
+    // A credits line whose own name LEADS with complimentary / bonus / incentive /
+    // promotional / free is free credits, even when the paper says they are "included"
+    // (TD: "Complimentary Credits included for Contract Year 1 only") - never one that
+    // only mentions them ("Credit Allocation (incl. any free credits)").
+    @TestVisible private static final Pattern FREE_CREDITS_NAME = Pattern.compile(
+        '(?i)^\\W*(complimentary|bonus|incentive|promotional|free)\\b');
+
+    @TestVisible
+    private static Boolean namesFreeCredits(String label) {
+        return label != null && FREE_CREDITS_NAME.matcher(label).find();
+    }
+
     @TestVisible
     private static String mapProduct(String raw, String label) {
         String s = ((raw == null ? '' : raw) + ' | ' + (label == null ? '' : label)).toLowerCase();
@@ -532,6 +550,7 @@ public with sharing class OrderFormLines {
         if (namesArvo(label) && (raw == null || raw.equalsIgnoreCase('Other') || !PRODUCTS.contains(raw))) {
             return 'Arvo Seats';
         }
+        if (raw != null && raw.equalsIgnoreCase('Included Credits') && namesFreeCredits(label)) return 'Free Credits';
         for (String p : PRODUCTS) if (raw != null && raw.equalsIgnoreCase(p)) return p;
         if (ARVO_NAME.matcher(s).find()) return 'Arvo Seats';
         if (s.contains('free seat') || s.contains('complimentary seat') || s.contains('free user')) return 'Free Seats';

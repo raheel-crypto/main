@@ -362,7 +362,7 @@ LINE ITEMS:
   * "Free Seats" - seats given at no charge ("5 complimentary seats").
   * "Paid Credits" - credits bought by their own price, usually a "Credit Commitment" (amount = the commitment).
   * "Included Credits" - credits that come with the seats and have no price of their own ("Credit Allocation included in the Platform Fee").
-  * "Free Credits" - complimentary / incentive / bonus credits.
+  * "Free Credits" - complimentary / incentive / bonus credits, even when the paper says they are "included" ("21,960,000 complimentary Credits included for Contract Year 1 only" is a Free Credits line).
   * "Hosting" (single-tenant / dedicated hosting fee), "Data Connection" (platform or data connection fee), "Professional Services" (implementation, integration, training - usually one-time), "Pilot Fee", "True-Up", "Other".
 - quantity / unit_price / amount AS WRITTEN - never multiply, add or annualise yourself; Apex works out each line's annual amount. "$100 per license per month" with 20 licenses: quantity 20, unit_price 100, amount null, basis "Monthly".
 - basis = how that line's price is written ("per month" Monthly, "per year" Annual, once for the whole subscription period Term, a one-time fee One-time). period = for credits, the period the quantity covers ("per year" year, "for the Subscription Period" contract).

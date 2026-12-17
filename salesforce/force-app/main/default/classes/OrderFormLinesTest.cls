@@ -192,6 +192,28 @@ private class OrderFormLinesTest {
         System.assertEquals(0, [SELECT COUNT() FROM Order_Form_Line__c WHERE Extraction__c = :row.Id]);
     }
 
+    // TD: "Complimentary Credits included for Contract Year 1 only" was read as Included
+    // Credits. A credits line whose own name leads with complimentary is free credits - on
+    // a fresh read and on lines already stored; one that only mentions free credits is not.
+    @isTest
+    static void complimentaryCreditsAreFreeCredits() {
+        List<OrderFormLines.Line> lines = OrderFormLines.parse(new List<Object>{
+            line('Included Credits', 'Complimentary Credits included for Contract Year 1', 21960000, null, null, null),
+            line('Included Credits', 'Credit Allocation (incl. any free credits)', 1500000, null, null, null) }, 12);
+        System.assertEquals('Free Credits', lines[0].product);
+        System.assertEquals('Included Credits', lines[1].product, 'Mentions free credits; is the allocation itself');
+
+        // Stored that way before the rule: re-aligning re-files it.
+        lines[0].product = 'Included Credits';
+        Order_Form_Extraction__c row = new Order_Form_Extraction__c(Type__c = 'New Business', License_Fees__c = 50000,
+            Credits_Purchased__c = 1500000, Free_Credits__c = 21960000);
+        List<String> notes = OrderFormLines.alignWith(lines, row, 12);
+        System.assertEquals(2, lines.size(), 'Nothing added: the free credits line is there');
+        System.assertEquals('Free Credits', lines[0].product);
+        System.assertEquals('Included Credits', lines[1].product);
+        System.assert(String.join(notes, ' ').contains('complimentary credits'), notes);
+    }
+
     private static Map<String, Object> dated(Map<String, Object> l, String startDate, String endDate, String quote) {
         l.put('start_date', startDate);
         l.put('end_date', endDate);

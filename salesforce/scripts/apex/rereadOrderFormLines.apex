@@ -19,7 +19,23 @@
 
 Boolean DRY_RUN = true;   // <-- false to start the re-read
 List<String> EXTRACTIONS = new List<String>{
-    'OFE-05306'   // TD | CIB - Post Pilot Expansion
+    // Lines left without dates: they name a "Year" that is not a whole contract year.
+    'OFE-04246',  // Truist | CIB Expansion | 500 Seats
+    'OFE-04315',  // Leerink Partners // 2-Year Flat Renewal
+    'OFE-04683',  // Catalyst Strategic Advisors | Upsell
+    'OFE-04866',  // Catalyst Strategic Advisors | Contract Replacement
+    'OFE-04719',  // Stifel | Expansion | IB + ER + FI Division-Wide
+    'OFE-04722',  // Arma | Expansion | 40 Seats
+    'OFE-04742',  // Baird | Research Division ELA
+    'OFE-04789',  // Stifel Bank | Expansion | Venture Banking
+    'OFE-04942',  // Rothschild | Global Advisory ELA
+    'OFE-05111',  // Nomura | Japan | 1100 Users
+    // A ramp inside the term: 450 licenses from 30 June 2026; seats stepped up in 2025.
+    'OFE-04227',  // Nomura // Expand (+151 Seats)
+    'OFE-04229',  // Nomura // Expand (+350 Seats)
+    'OFE-04832',  // Nomura // 2028 Contract Extension (749 Seats)
+    'OFE-04598'   // Wells Fargo | IB Land | 2000 Users
+    // Done 17 Dec 2026: 'OFE-05306' (TD | CIB - Post Pilot Expansion)
 };
 
 Map<Id, Order_Form_Extraction__c> rows = new Map<Id, Order_Form_Extraction__c>([

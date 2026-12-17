@@ -12,10 +12,12 @@
 // calls, nothing on the extraction itself changes. Safe to run again.
 //
 // ACTION = 'START'  starts the batch (a few minutes).
-// ACTION = 'REPORT' shows where the lines stand, and lists the deals whose
-//                   lines mix a named contract year with lines that name none -
-//                   the ones worth re-reading for a ramp
-//                   (scripts/apex/rereadOrderFormLines.apex).
+// ACTION = 'REPORT' shows where the lines stand, and lists the deals worth
+//                   re-reading for their dates (scripts/apex/rereadOrderFormLines.apex):
+//                   those whose recurring lines got no dates (they name a "Year 2"
+//                   that is not a whole contract year - the dates are on the paper),
+//                   and those whose lines mix a named contract year with lines
+//                   that name none (a ramp).
 //
 // Run: sf apex run --target-org rogo --file scripts/apex/dateOrderFormLines.apex
 // =============================================================================
@@ -33,6 +35,19 @@ if (ACTION == 'START') {
     ]) {
         System.debug('   ' + (ar.get('src') == null ? '(no dates)' : (String) ar.get('src')) + ': ' + ar.get('n'));
     }
+    Map<String, Integer> undated = new Map<String, Integer>();
+    for (Order_Form_Line__c l : [
+        SELECT Extraction__r.Name, Extraction__r.Opportunity__r.Name FROM Order_Form_Line__c
+        WHERE Dates_From__c = null AND Extraction__r.Is_Current__c = true AND Basis__c != 'One-time'
+          AND Product__c NOT IN ('Professional Services', 'True-Up')
+        ORDER BY Extraction__r.Name
+    ]) {
+        String k = l.Extraction__r.Name + ' | ' + l.Extraction__r.Opportunity__r.Name;
+        undated.put(k, (undated.containsKey(k) ? undated.get(k) : 0) + 1);
+    }
+    System.debug('--- Current deals with recurring lines left without dates (' + undated.size()
+        + '): the year they name is not a whole contract year. Re-read them for the paper\'s dates.');
+    for (String k : undated.keySet()) System.debug('   ' + k + ' | ' + undated.get(k) + ' line(s) without dates');
     Set<Id> named = new Set<Id>();
     for (AggregateResult ar : [
         SELECT Extraction__c ex FROM Order_Form_Line__c
