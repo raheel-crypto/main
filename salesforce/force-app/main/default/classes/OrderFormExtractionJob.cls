@@ -1845,9 +1845,12 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         ]) {
             Order_Form_Extraction__c row = cur.clone(true, true, false, false);
             List<OrderFormLines.Line> lines = OrderFormLines.fromJson(cur.Line_Items__c);
+            // The stored lines as they are written today. Lines stored before a line carried
+            // its dates lack those two keys; that alone is not a change to write.
+            String stored = OrderFormLines.toJson(lines);
             OrderFormLines.alignWith(lines, row, cur.Contract_Length_Months__c);
             applyLines(row, lines, cur.Opportunity__r, new Derivations(null), false);
-            if (row.Line_Items__c == cur.Line_Items__c && row.Arvo_Seats__c == cur.Arvo_Seats__c
+            if (row.Line_Items__c == stored && row.Arvo_Seats__c == cur.Arvo_Seats__c
                     && row.Free_Seats__c == cur.Free_Seats__c && row.Included_Credits__c == cur.Included_Credits__c
                     && row.Free_Credits__c == cur.Free_Credits__c
                     && row.Lines_Recurring_Annual__c == cur.Lines_Recurring_Annual__c

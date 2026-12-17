@@ -553,6 +553,63 @@ private class OrderFormLinesTest {
         System.assertEquals(25, OrderFormLines.quantityOf(lines, 'Arvo Seats'));
     }
 
+    // Nomura: "Deployment & Hosting Fees (Year 1 - JPY tenant)" came back as Rogo Seats on
+    // two reads, and the alignment then put the deal's 2,450 seats on it. A line whose own
+    // name says hosting, and names no seats or licences, is Hosting - on a fresh read and
+    // on lines already stored that way.
+    @isTest
+    static void aHostingFeeReadAsSeatsIsHosting() {
+        List<OrderFormLines.Line> lines = OrderFormLines.parse(new List<Object>{
+            line('Rogo Seats', 'Deployment & Hosting Fees (Year 1 - JPY tenant)', null, null, 100000, 'One-time'),
+            line('Rogo Seats', 'License Fees (Year 1 - 2000 licenses)', 2000, null, 1934000, 'Annual'),
+            line('Rogo Seats', 'Platform & Hosting Fee', 10, null, 50000, 'Annual'),
+            line('Rogo Seats', 'License Fees - Phased Deployment (Year 1, 7 users)', 7, null, 51800, 'Annual'),
+            line('Hosting', 'Hosted user environment', null, null, 20000, 'Annual')
+        }, 24);
+        System.assertEquals('Hosting', lines[0].product);
+        System.assertEquals('Rogo Seats', lines[1].product);
+        System.assertEquals('Rogo Seats', lines[2].product, 'A platform fee that includes hosting stays as read');
+        System.assertEquals('Rogo Seats', lines[3].product);
+        System.assertEquals('Hosting', lines[4].product);
+
+        // Stored as seats, with the extraction's seat count on it: re-aligning re-files it.
+        lines[0].product = 'Rogo Seats';
+        lines[0].quantity = 2450;
+        Order_Form_Extraction__c row = new Order_Form_Extraction__c(Type__c = 'Renewal', Seat_Licenses__c = 2450,
+            License_Fees__c = 1934000);
+        List<String> notes = OrderFormLines.alignWith(lines, row, 24);
+        System.assertEquals(5, lines.size(), 'Nothing added: the seats line is there');
+        System.assertEquals('Hosting', lines[0].product);
+        System.assertEquals(null, lines[0].quantity, 'The seat count goes back off the hosting line');
+        System.assertEquals(100000, lines[0].amount);
+        System.assertEquals(2000, lines[1].quantity);
+        System.assert(String.join(notes, ' ').contains('hosting fee'), notes);
+    }
+
+    // Lines stored before a line carried its dates lack those two keys. Re-aligning does
+    // not count that as a change: only rows whose lines or totals really differ come back.
+    @isTest
+    static void realignLeavesLinesThatOnlyLackNewKeys() {
+        Opportunity opp = new Opportunity(Name = 'Realign Old Lines', StageName = '4 - Proposal', CloseDate = Date.today());
+        insert opp;
+        Order_Form_Extraction__c row = new Order_Form_Extraction__c(Opportunity__c = opp.Id, Extraction_Status__c = 'Success',
+            Type__c = 'New Business', Value_Basis__c = 'Annual', Seat_Licenses__c = 10, License_Fees__c = 50000,
+            Annual_Recurring_Revenue__c = 50000, Contract_Length_Months__c = 12, Lines_Read_At__c = System.now(),
+            Lines_Recurring_Annual__c = 50000, Lines_Mismatch__c = false,
+            Line_Items__c = '[{"unitPrice":null,"recurring":true,"quote":"Platform Fee","quantity":10,'
+                + '"product":"Rogo Seats","period":null,"note":null,"lineNo":1,"label":"Platform Fee",'
+                + '"creditsPerSeat":null,"change":null,"basis":"Annual","annualAmount":50000.00,"amount":50000}]');
+        insert row;
+        System.assertEquals(0, OrderFormExtractionJob.realignLines(new Set<Id>{ row.Id }).size(),
+            'Nothing about the lines or their totals changes');
+
+        // A real difference still comes back: the audit flag is out of date.
+        update new Order_Form_Extraction__c(Id = row.Id, Lines_Mismatch__c = true);
+        List<Order_Form_Extraction__c> changes = OrderFormExtractionJob.realignLines(new Set<Id>{ row.Id });
+        System.assertEquals(1, changes.size());
+        System.assertEquals(false, changes[0].Lines_Mismatch__c);
+    }
+
     // A fee for the line's own period is spread over that period, not the contract term:
     // Nomura's $761,513 for 450 licences from 30 June 2026 to 30 March 2028 is $435,150 a
     // year (450 x $967), not $380,756.50 (x 12/24).

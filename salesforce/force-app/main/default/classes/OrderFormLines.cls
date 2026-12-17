@@ -260,7 +260,10 @@ public with sharing class OrderFormLines {
     public static List<String> alignWith(List<Line> lines, Order_Form_Extraction__c row, Decimal termMonths) {
         List<String> notes = new List<String>();
         // A meeting assistant line read as "Other" (stored before the name was known) is Arvo;
-        // complimentary credits read as "Included Credits" are free credits.
+        // a hosting fee read as seats is Hosting; complimentary credits read as "Included
+        // Credits" are free credits.
+        Boolean amend = AMEND_TYPES.contains(row.Type__c);
+        Decimal seats = (amend && row.Seats_Added__c != null) ? row.Seats_Added__c : row.Seat_Licenses__c;
         for (Line l : lines) {
             if (l.product == 'Other' && namesArvo(l.label)) {
                 l.product = 'Arvo Seats';
@@ -269,18 +272,24 @@ public with sharing class OrderFormLines {
                 notes.add('Line ' + l.lineNo + ' ("' + l.label + '") is Rogo\'s meeting assistant (Arvo / Rogo Notes), '
                     + 'not Other.');
             }
+            if (l.product == 'Rogo Seats' && namesHostingOnly(l.label)) {
+                l.product = 'Hosting';
+                // The extraction's seat count, put on it as the first seats line, goes with the product.
+                if (l.quantity != null && l.quantity == seats) l.quantity = null;
+                l.annualAmount = null;
+                annualise(l, termMonths);
+                notes.add('Line ' + l.lineNo + ' ("' + l.label + '") is a hosting fee, not seats.');
+            }
             if (l.product == 'Included Credits' && namesFreeCredits(l.label)) {
                 l.product = 'Free Credits';
                 notes.add('Line ' + l.lineNo + ' ("' + l.label + '") is complimentary credits, not credits that come '
                     + 'with the seats.');
             }
         }
-        Boolean amend = AMEND_TYPES.contains(row.Type__c);
         String basis = mapBasis(row.Value_Basis__c);
         Decimal seatFee = row.License_Fees__c;
         Decimal commitFee = row.Credit_Commit_Fee__c;
         Decimal credits = (amend && row.Credits_Added__c != null) ? row.Credits_Added__c : row.Credits_Purchased__c;
-        Decimal seats = (amend && row.Seats_Added__c != null) ? row.Seats_Added__c : row.Seat_Licenses__c;
 
         // Credits: paid by a commitment, or included with the seats.
         Line paid = first(lines, 'Paid Credits');
@@ -608,6 +617,17 @@ public with sharing class OrderFormLines {
         return label != null && FREE_CREDITS_NAME.matcher(label).find();
     }
 
+    // A hosting fee read as seats (Nomura: "Deployment & Hosting Fees (Year 1 - JPY
+    // tenant)" came back as Rogo Seats on two reads): the line's own name says hosting
+    // and names no seats, users, licences, subscription or platform.
+    @TestVisible private static final Pattern HOSTING_NAME = Pattern.compile('(?i)\\bhost(ing|ed)\\b');
+    private static final Pattern SEAT_WORDS = Pattern.compile('(?i)(seat|user|licen[cs]|subscription|platform)');
+
+    @TestVisible
+    private static Boolean namesHostingOnly(String label) {
+        return label != null && HOSTING_NAME.matcher(label).find() && !SEAT_WORDS.matcher(label).find();
+    }
+
     @TestVisible
     private static String mapProduct(String raw, String label) {
         String s = ((raw == null ? '' : raw) + ' | ' + (label == null ? '' : label)).toLowerCase();
@@ -616,6 +636,7 @@ public with sharing class OrderFormLines {
             return 'Arvo Seats';
         }
         if (raw != null && raw.equalsIgnoreCase('Included Credits') && namesFreeCredits(label)) return 'Free Credits';
+        if (raw != null && raw.equalsIgnoreCase('Rogo Seats') && namesHostingOnly(label)) return 'Hosting';
         for (String p : PRODUCTS) if (raw != null && raw.equalsIgnoreCase(p)) return p;
         if (ARVO_NAME.matcher(s).find()) return 'Arvo Seats';
         if (s.contains('free seat') || s.contains('complimentary seat') || s.contains('free user')) return 'Free Seats';
