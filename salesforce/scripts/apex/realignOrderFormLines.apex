@@ -16,7 +16,10 @@
 //
 // It also re-files a meeting assistant line read as "Other" (RKS: "Rogo Meeting
 // Assistant Fee") as Arvo Seats - Arvo, Rogo Notes and the Rogo Meeting
-// Assistant are one product.
+// Assistant are one product - and applies the rules that use a line's dates:
+// a fee for the line's own period is spread over that period (not the contract
+// term), and quantities for different periods are not added together (100
+// intern seats in each of two contract years are 100 Free Seats, not 200).
 //
 // ONLY_EXTRACTIONS: limit it to these extractions by name (e.g. 'OFE-05097');
 // leave empty for every current closed-won extraction with lines.
@@ -32,12 +35,14 @@ List<String> ONLY_EXTRACTIONS = new List<String>{
 
 Map<Id, Order_Form_Extraction__c> rows = ONLY_EXTRACTIONS.isEmpty()
     ? new Map<Id, Order_Form_Extraction__c>([
-        SELECT Id, Opportunity__r.Name, Lines_Recurring_Annual__c, Lines_Mismatch__c, Arvo_Seats__c
+        SELECT Id, Name, Opportunity__r.Name, Lines_Recurring_Annual__c, Lines_Mismatch__c, Arvo_Seats__c,
+               Free_Seats__c, Included_Credits__c
         FROM Order_Form_Extraction__c
         WHERE Is_Current__c = true AND Lines_Read_At__c != null AND Opportunity__r.StageName = 'Closed Won'
     ])
     : new Map<Id, Order_Form_Extraction__c>([
-        SELECT Id, Opportunity__r.Name, Lines_Recurring_Annual__c, Lines_Mismatch__c, Arvo_Seats__c
+        SELECT Id, Name, Opportunity__r.Name, Lines_Recurring_Annual__c, Lines_Mismatch__c, Arvo_Seats__c,
+               Free_Seats__c, Included_Credits__c
         FROM Order_Form_Extraction__c
         WHERE Name IN :ONLY_EXTRACTIONS AND Lines_Read_At__c != null
     ]);
@@ -51,8 +56,11 @@ for (Order_Form_Extraction__c c : changes) {
     if (before.Lines_Mismatch__c == true && c.Lines_Mismatch__c != true) nowMatching++;
     if (before.Lines_Mismatch__c != true && c.Lines_Mismatch__c == true) nowMismatched++;
     if (shown < 25) {
-        System.debug(before.Opportunity__r.Name + ' | lines a year ' + before.Lines_Recurring_Annual__c + ' -> '
-            + c.Lines_Recurring_Annual__c + ' | Arvo seats ' + before.Arvo_Seats__c + ' -> ' + c.Arvo_Seats__c
+        System.debug(before.Name + ' | ' + before.Opportunity__r.Name + ' | lines a year '
+            + before.Lines_Recurring_Annual__c + ' -> ' + c.Lines_Recurring_Annual__c
+            + ' | Arvo seats ' + before.Arvo_Seats__c + ' -> ' + c.Arvo_Seats__c
+            + ' | free seats ' + before.Free_Seats__c + ' -> ' + c.Free_Seats__c
+            + ' | included credits ' + before.Included_Credits__c + ' -> ' + c.Included_Credits__c
             + (c.Lines_Mismatch__c == true ? ' | MISMATCH' : ''));
         shown++;
     }

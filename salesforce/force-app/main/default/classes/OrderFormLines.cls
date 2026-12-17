@@ -65,7 +65,8 @@ public with sharing class OrderFormLines {
      * The model's Line_Items, normalised: product and basis mapped to their
      * picklist values, the annual amount of each recurring line worked out
      * (amount as written, else unit price x quantity; per month x 12, per quarter
-     * x 4, per term x 12 / term months). Empty when the reply has none.
+     * x 4, per term x 12 / term months - or the months of the line's own dates,
+     * when the paper gives it both). Empty when the reply has none.
      */
     public static List<Line> parse(Object raw, Decimal termMonths) {
         List<Line> out = new List<Line>();
@@ -108,18 +109,39 @@ public with sharing class OrderFormLines {
             how = l.unitPrice + ' x ' + l.quantity;
         }
         if (value == null || l.basis == null) return;
+        // A fee for the line's own period (a stub first year, seats added part-way) is
+        // spread over that period, not over the whole contract term.
+        Decimal own = l.basis == 'Term' ? ownMonths(l) : null;
+        Decimal months = own != null ? own : termMonths;
         Decimal annual;
         if (l.basis == 'Annual') annual = value;
         else if (l.basis == 'Monthly') annual = value * 12;
         else if (l.basis == 'Quarterly') annual = value * 4;
-        else if (l.basis == 'Term' && termMonths != null && termMonths > 0) annual = (value * 12).divide(termMonths, 2);
+        else if (l.basis == 'Term' && months != null && months > 0) annual = (value * 12).divide(months, 2);
         if (annual == null) return;
         l.annualAmount = annual.setScale(2, RoundingMode.HALF_UP);
         if (how != null || l.basis != 'Annual') {
             l.note = (how != null ? how : String.valueOf(value)) + ' ' + l.basis.toLowerCase()
                 + (l.basis == 'Monthly' ? ' x 12' : l.basis == 'Quarterly' ? ' x 4'
-                    : l.basis == 'Term' ? ' x 12/' + termMonths : '') + ' = ' + l.annualAmount + ' a year';
+                    : l.basis == 'Term' ? ' x 12/' + months + (own != null ? ' (the months the line itself covers)' : '')
+                    : '') + ' = ' + l.annualAmount + ' a year';
         }
+    }
+
+    // The months a line's own dates cover, when the paper gives both sides: whole
+    // months when the period is month-aligned, else days x 12 / 365.25, snapped to
+    // the whole month within 0.1 (as the contract term is). Null under a month.
+    private static Decimal ownMonths(Line l) {
+        Date startD = toDate(l.startDate);
+        Date endD = toDate(l.endDate);
+        if (startD == null || endD == null || endD < startD) return null;
+        Date after = endD.addDays(1);
+        Integer k = startD.monthsBetween(after);
+        if (k > 0 && startD.addMonths(k) == after) return k;
+        Decimal f = (Decimal.valueOf(startD.daysBetween(endD) + 1) * 12).divide(365.25, 6, RoundingMode.HALF_UP);
+        if (f < 1) return null;
+        Decimal whole = f.setScale(0, RoundingMode.HALF_UP);
+        return (f - whole).abs() <= 0.1 ? whole : f.setScale(2, RoundingMode.HALF_UP);
     }
 
     /** The annual amount of the recurring lines of these products (null when there are none). */
@@ -134,12 +156,53 @@ public with sharing class OrderFormLines {
 
     /** The quantity on the lines of this product (null when there are none). */
     public static Decimal quantityOf(List<Line> lines, String product) {
-        Decimal total;
-        for (Line l : lines) {
-            if (l.product != product || l.quantity == null) continue;
-            total = (total == null ? 0 : total) + l.quantity;
+        return quantityOf(lines, product, null, null);
+    }
+
+    /**
+     * The quantity of this product the customer has at one time (null when there
+     * are none): lines for the same period add up, lines for different periods
+     * do not (100 intern seats in each of two contract years are 100, not 200).
+     */
+    public static Decimal quantityOf(List<Line> lines, String product, Date termStart, Date termEnd) {
+        List<Decimal> counts = new List<Decimal>();
+        for (Line l : lines) counts.add(l.product == product ? l.quantity : null);
+        return mostAtOnce(lines, counts, termStart, termEnd);
+    }
+
+    /**
+     * The most of these counts (one per line; null = not counted) in force on any
+     * one day, each line counted over the period spanOf() gives it and a line with
+     * no period counted throughout. Periods that only share a boundary day (a year
+     * that ends the day the next begins) do not add up. Null when nothing is counted.
+     */
+    public static Decimal mostAtOnce(List<Line> lines, List<Decimal> counts, Date termStart, Date termEnd) {
+        List<Span> spans = new List<Span>();
+        Set<Date> days = new Set<Date>();
+        Decimal sum;
+        Decimal largest;
+        for (Integer i = 0; i < lines.size(); i++) {
+            Span s = counts[i] == null ? null : spanOf(lines[i], termStart, termEnd);
+            spans.add(s);
+            if (s == null) continue;
+            sum = (sum == null ? 0 : sum) + counts[i];
+            if (largest == null || counts[i] > largest) largest = counts[i];
+            // The total only changes at a start or after an end: a day just inside each is enough.
+            if (s.startDate != null) days.add(s.startDate.addDays(1));
+            if (s.endDate != null) days.add(s.endDate.addDays(-1));
         }
-        return total;
+        if (sum == null || days.isEmpty()) return sum;
+        Decimal most = largest;
+        for (Date d : days) {
+            Decimal onDay = 0;
+            for (Integer i = 0; i < spans.size(); i++) {
+                Span s = spans[i];
+                if (s == null || (s.startDate != null && s.startDate > d) || (s.endDate != null && s.endDate < d)) continue;
+                onDay += counts[i];
+            }
+            if (onDay > most) most = onDay;
+        }
+        return most;
     }
 
     /** The seats on the Rogo / Arvo seat lines priced at this unit price (null when none). */

@@ -10,7 +10,8 @@
 // This re-reads the files of the extractions named below with the FOCUSED
 // lines prompt and replaces only their lines (and the line totals). Nothing
 // else on the extraction changes. One API call per extraction, about a minute
-// each. A re-read that finds no lines leaves the lines already there.
+// each. A re-read that finds no lines, or prices no recurring line where the
+// stored lines do, leaves the lines already there.
 //
 // EXTRACTIONS: the extractions to re-read, by name. At most 25 a run.
 // DRY_RUN = true (default) lists them and their lines as they stand.
@@ -20,24 +21,10 @@
 
 Boolean DRY_RUN = true;   // <-- false to start the re-read
 List<String> EXTRACTIONS = new List<String>{
-    // Read on 17 Dec 2026 when a line's dates meant the period charged; they mean access.
-    'OFE-05306',  // TD | CIB - Post Pilot Expansion
-    // Lines left without dates: they name a "Year" that is not a whole contract year.
-    'OFE-04246',  // Truist | CIB Expansion | 500 Seats
-    'OFE-04315',  // Leerink Partners // 2-Year Flat Renewal
-    'OFE-04683',  // Catalyst Strategic Advisors | Upsell
-    'OFE-04866',  // Catalyst Strategic Advisors | Contract Replacement
-    'OFE-04719',  // Stifel | Expansion | IB + ER + FI Division-Wide
-    'OFE-04722',  // Arma | Expansion | 40 Seats
-    'OFE-04742',  // Baird | Research Division ELA
-    'OFE-04789',  // Stifel Bank | Expansion | Venture Banking
-    'OFE-04942',  // Rothschild | Global Advisory ELA
-    'OFE-05111',  // Nomura | Japan | 1100 Users
-    // A ramp inside the term: 450 licenses from 30 June 2026; seats stepped up in 2025.
+    // Re-read on 17 Dec 2026 and came back worse: one hosting line where the paper has seven.
     'OFE-04227',  // Nomura // Expand (+151 Seats)
-    'OFE-04229',  // Nomura // Expand (+350 Seats)
-    'OFE-04832',  // Nomura // 2028 Contract Extension (749 Seats)
-    'OFE-04598'   // Wells Fargo | IB Land | 2000 Users
+    // Its Year 1 hosting fee was filed as Rogo Seats (2,450 seats on a $100,000 hosting line).
+    'OFE-04832'   // Nomura // 2028 Contract Extension (749 Seats)
 };
 
 Map<Id, Order_Form_Extraction__c> rows = new Map<Id, Order_Form_Extraction__c>([

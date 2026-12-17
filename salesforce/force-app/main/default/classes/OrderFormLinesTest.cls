@@ -461,7 +461,9 @@ private class OrderFormLinesTest {
         Test.setMock(HttpCalloutMock.class, new LinesMock(new List<Object>{
             line('Rogo Seats', 'Platform Fee (Analysts)', 873, 1100, 960300, 'Annual'),
             dated(line('Rogo Seats', 'Platform Fee (UK team)', 64, 1100, 52800, 'Annual'), '2027-04-01', '2027-12-29',
-                '64 users x $1,100 per user per year x (9/12) months = $52,800.00') }));
+                '64 users x $1,100 per user per year x (9/12) months = $52,800.00'),
+            dated(line('Free Seats', 'Free User Licenses - Interns', 100, null, null, null), '2026-12-30', '2027-06-29', null),
+            dated(line('Free Seats', 'Free User Licenses - Interns', 100, null, null, null), '2027-06-30', '2027-12-29', null) }));
 
         Test.startTest();
         Database.executeBatch(new OrderFormLinesBackfillBatch(new Set<Id>{ row.Id }), 1);
@@ -471,14 +473,115 @@ private class OrderFormLinesTest {
             SELECT Quantity__c, Start_Date__c, End_Date__c, Dates_From__c FROM Order_Form_Line__c
             WHERE Extraction__c = :row.Id ORDER BY Line_Number__c
         ];
-        System.assertEquals(2, recs.size(), 'The re-read replaces the lines');
+        System.assertEquals(4, recs.size(), 'The re-read replaces the lines');
         System.assertEquals(873, recs[0].Quantity__c);
         System.assertEquals(Date.newInstance(2026, 12, 30), recs[0].Start_Date__c);
         System.assertEquals('Contract term', recs[0].Dates_From__c);
         System.assertEquals(Date.newInstance(2027, 4, 1), recs[1].Start_Date__c);
         System.assertEquals(Date.newInstance(2027, 12, 29), recs[1].End_Date__c);
         System.assertEquals('Order form', recs[1].Dates_From__c);
-        System.assertEquals(1013100, [SELECT License_Fees__c FROM Order_Form_Extraction__c WHERE Id = :row.Id].License_Fees__c,
-            'Nothing else on the row changes');
+        Order_Form_Extraction__c after = [SELECT License_Fees__c, Free_Seats__c FROM Order_Form_Extraction__c WHERE Id = :row.Id];
+        System.assertEquals(1013100, after.License_Fees__c, 'Nothing else on the row changes');
+        System.assertEquals(100, after.Free_Seats__c, 'The same 100 interns in two periods, not 200');
+    }
+
+    // Nomura: a re-read came back with one hosting line where seven priced lines were
+    // stored. A re-read that prices no recurring line does not replace lines that do.
+    @isTest
+    static void thinRereadKeepsTheLinesAlreadyThere() {
+        Account a = new Account(Name = 'Lines Thin Reread Co');
+        insert a;
+        Opportunity opp = new Opportunity(Name = 'Lines Thin Reread', StageName = 'Closed Won', CloseDate = Date.today().addDays(-10),
+            AccountId = a.Id, Type = 'New Business');
+        insert opp;
+        Order_Form_Extraction__c row = new Order_Form_Extraction__c(Opportunity__c = opp.Id, Extraction_Status__c = 'Success',
+            Is_Current__c = true, Type__c = 'New Business', Annual_Recurring_Revenue__c = 1013100,
+            Contract_Length_Months__c = 12, Extracted_At__c = System.now().addDays(-5),
+            Lines_Read_At__c = System.now().addDays(-5), Lines_Recurring_Annual__c = 1013100,
+            Line_Items__c = OrderFormLines.toJson(OrderFormLines.parse(new List<Object>{
+                line('Rogo Seats', 'Platform Fee', 937, null, 1013100, 'Annual') }, 12)));
+        insert row;
+        insert new ContentVersion(Title = 'Order Form', PathOnClient = 'Order Form.pdf',
+            VersionData = Blob.valueOf('%PDF-1.4 fake bytes for unit test'), FirstPublishLocationId = opp.Id);
+
+        Test.setMock(HttpCalloutMock.class, new LinesMock(new List<Object>{
+            line('Hosting', 'Deployment & Hosting Fees - Year 1', null, null, 100000, 'One-time') }));
+
+        Test.startTest();
+        Database.executeBatch(new OrderFormLinesBackfillBatch(new Set<Id>{ row.Id }), 1);
+        Test.stopTest();
+
+        Order_Form_Extraction__c after = [SELECT Lines_Recurring_Annual__c FROM Order_Form_Extraction__c WHERE Id = :row.Id];
+        System.assertEquals(1013100, after.Lines_Recurring_Annual__c);
+        List<Order_Form_Line__c> recs = [SELECT Product__c, Quantity__c FROM Order_Form_Line__c WHERE Extraction__c = :row.Id];
+        System.assertEquals(1, recs.size());
+        System.assertEquals(937, recs[0].Quantity__c, 'The stored lines stay');
+    }
+
+    // Truist: 100 intern seats in each of two periods are 100 seats, not 200. Catalyst:
+    // the credits that come with the seats in year 1 and in year 2 are the larger year,
+    // not both. Lines for the same period still add up.
+    @isTest
+    static void quantitiesForDifferentPeriodsAreNotAddedUp() {
+        Date termStart = Date.newInstance(2026, 6, 30);
+        Date termEnd = Date.newInstance(2027, 12, 30);
+        List<OrderFormLines.Line> lines = OrderFormLines.parse(new List<Object>{
+            dated(line('Free Seats', 'Free User Licenses - Interns', 100, null, null, null), '2026-06-30', '2026-12-30', null),
+            dated(line('Free Seats', 'Free User Licenses - Interns', 100, null, null, null), '2026-12-31', '2027-12-30', null),
+            dated(line('Included Credits', 'Credit Allocation - prior Credits', 400000, null, null, null),
+                '2026-06-30', '2026-12-30', null),
+            dated(line('Included Credits', 'Credit Allocation - with added users', 641667, null, null, null),
+                '2026-06-30', '2026-12-30', null),
+            dated(line('Included Credits', 'Credit Allocation', 1100000, null, null, null), '2026-12-31', '2027-12-30', null),
+            line('Arvo Seats', 'Arvo Subscription', 20, 100, null, 'Monthly'),
+            dated(line('Arvo Seats', 'Arvo Subscription - added', 5, 100, null, 'Monthly'), '2027-01-15', null, null),
+            // One period ends the day the next begins: still two periods.
+            dated(line('Free Credits', 'Complimentary Credits', 10, null, null, null), '2026-06-30', '2026-12-31', null),
+            dated(line('Free Credits', 'Complimentary Credits', 12, null, null, null), '2026-12-31', '2027-12-30', null),
+            line('Paid Credits', 'Credit Commitment', 1000000, 0.02, null, 'Annual')
+        }, 18);
+        System.assertEquals(100, OrderFormLines.quantityOf(lines, 'Free Seats', termStart, termEnd));
+        System.assertEquals(1100000, OrderFormLines.quantityOf(lines, 'Included Credits', termStart, termEnd),
+            'Year 1 is 400,000 + 641,667; year 2 is 1,100,000');
+        System.assertEquals(25, OrderFormLines.quantityOf(lines, 'Arvo Seats', termStart, termEnd),
+            'Seats added part-way sit on top of the ones already there');
+        System.assertEquals(12, OrderFormLines.quantityOf(lines, 'Free Credits', termStart, termEnd));
+        System.assertEquals(1000000, OrderFormLines.quantityOf(lines, 'Paid Credits', termStart, termEnd));
+        System.assertEquals(null, OrderFormLines.quantityOf(lines, 'Hosting', termStart, termEnd));
+        // With no contract dates the paper's own dates still tell the periods apart.
+        System.assertEquals(100, OrderFormLines.quantityOf(lines, 'Free Seats'));
+        System.assertEquals(25, OrderFormLines.quantityOf(lines, 'Arvo Seats'));
+    }
+
+    // A fee for the line's own period is spread over that period, not the contract term:
+    // Nomura's $761,513 for 450 licences from 30 June 2026 to 30 March 2028 is $435,150 a
+    // year (450 x $967), not $380,756.50 (x 12/24).
+    @isTest
+    static void aFeeForTheLinesOwnPeriodIsSpreadOverThatPeriod() {
+        List<OrderFormLines.Line> lines = OrderFormLines.parse(new List<Object>{
+            dated(line('Rogo Seats', 'License Fees - 450 new licenses', 450, null, 761513, 'for the period'),
+                '2026-06-30', '2028-03-30', null),
+            dated(line('Rogo Seats', 'Subscription Fee (prorated initial term)', null, null, 37500, 'Term'),
+                '2025-12-31', '2026-03-30', null),
+            dated(line('Rogo Seats', 'Base License Fees - Subscription Year 1', 100, null, 46875, 'Term'),
+                '2026-04-13', '2026-11-29', null),
+            dated(line('Rogo Seats', 'Subscription Year 2 Base License Fees', null, null, 1080000, 'Term'),
+                '2026-11-30', '2027-11-29', null),
+            dated(line('Hosting', 'Hosting', null, null, 24000, 'Term'), '2026-06-30', null, null),
+            dated(line('Rogo Seats', 'Platform Fee (UK team)', 64, 1100, 52800, 'Annual'), '2027-04-01', '2027-12-29', null)
+        }, 24);
+        System.assertEquals(435150.29, lines[0].annualAmount, '761,513 for its own 21 months');
+        System.assert(lines[0].note.contains('x 12/21'), lines[0].note);
+        System.assertEquals(150000, lines[1].annualAmount, '37,500 for three months');
+        System.assertEquals(74110.67, lines[2].annualAmount, '46,875 for 231 days (7.59 months)');
+        System.assertEquals(1080000, lines[3].annualAmount, 'A twelve-month period: the amount itself');
+        System.assertEquals(12000, lines[4].annualAmount, 'One side open: the contract term, as before');
+        System.assertEquals(52800, lines[5].annualAmount, 'An annual price is never rescaled by its dates');
+
+        // Stored lines pick the rule up when they are re-aligned.
+        List<OrderFormLines.Line> stored = OrderFormLines.fromJson(OrderFormLines.toJson(lines));
+        stored[0].annualAmount = 380756.50;
+        OrderFormLines.alignWith(stored, new Order_Form_Extraction__c(Type__c = 'New Business'), 24);
+        System.assertEquals(435150.29, stored[0].annualAmount);
     }
 }

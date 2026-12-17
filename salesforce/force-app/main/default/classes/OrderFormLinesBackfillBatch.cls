@@ -15,8 +15,9 @@
  *
  * Given extraction ids (scripts/apex/rereadOrderFormLines.apex), it re-reads the
  * lines of exactly those extractions, read before or not - for a deal whose
- * lines need the dates of a ramp from the paper. A re-read that finds no lines
- * leaves the lines already there.
+ * lines need the dates of a ramp from the paper. A re-read that finds no lines,
+ * or prices no recurring line where the stored lines do, leaves the lines
+ * already there.
  */
 public with sharing class OrderFormLinesBackfillBatch implements Database.Batchable<SObject>, Database.AllowsCallouts, Database.Stateful {
 
@@ -53,9 +54,12 @@ public with sharing class OrderFormLinesBackfillBatch implements Database.Batcha
     public Database.QueryLocator start(Database.BatchableContext bc) {
         if (only != null) {
             Set<Id> ids = only;
-            return Database.getQueryLocator([SELECT Id, Opportunity__c FROM Order_Form_Extraction__c WHERE Id IN :ids]);
+            return Database.getQueryLocator([
+                SELECT Id, Opportunity__c, Lines_Recurring_Annual__c FROM Order_Form_Extraction__c WHERE Id IN :ids
+            ]);
         }
-        return Database.getQueryLocator('SELECT Id, Opportunity__c FROM Order_Form_Extraction__c ' + TARGET_WHERE
+        return Database.getQueryLocator('SELECT Id, Opportunity__c, Lines_Recurring_Annual__c FROM Order_Form_Extraction__c '
+            + TARGET_WHERE
             + ' ORDER BY Opportunity__r.CloseDate DESC NULLS LAST');
     }
 
@@ -63,7 +67,9 @@ public with sharing class OrderFormLinesBackfillBatch implements Database.Batcha
         // Every read first: no DML may come before a callout in the transaction.
         Map<Id, Map<String, Object>> replies = new Map<Id, Map<String, Object>>();
         Map<Id, Boolean> partial = new Map<Id, Boolean>();
+        Map<Id, Decimal> pricedBefore = new Map<Id, Decimal>();
         for (Order_Form_Extraction__c row : scope) {
+            pricedBefore.put(row.Id, row.Lines_Recurring_Annual__c);
             Map<Id, List<Id>> docsByOpp = OrderFormExtractor.findAllDocuments(new Set<Id>{ row.Opportunity__c });
             List<Id> docs = docsByOpp.get(row.Opportunity__c);
             if (docs == null || docs.isEmpty()) { note('left unread: no files'); continue; }
@@ -83,6 +89,12 @@ public with sharing class OrderFormLinesBackfillBatch implements Database.Batcha
             Order_Form_Extraction__c u = OrderFormExtractionJob.linesFrom(rowId, replies.get(rowId));
             if (u.Line_Items__c == null && only != null) {
                 note('kept as they were: the re-read found no lines');
+                continue;
+            }
+            // A thin re-read (Nomura: one hosting line where seven lines were stored) is no
+            // improvement: lines that price a recurring fee are not replaced by ones that price none.
+            if (only != null && pricedBefore.get(rowId) != null && u.Lines_Recurring_Annual__c == null) {
+                note('kept as they were: the re-read priced no recurring line where the stored lines do');
                 continue;
             }
             if (u.Line_Items__c == null && partial.get(rowId)) {

@@ -1741,22 +1741,26 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             if (!aligned.isEmpty()) d.mark('Line_Items', String.join(aligned, ' '));
         }
         row.Line_Items__c = OrderFormLines.toJson(lines);
-        row.Arvo_Seats__c = OrderFormLines.quantityOf(lines, 'Arvo Seats');
-        row.Free_Seats__c = OrderFormLines.quantityOf(lines, 'Free Seats');
-        row.Included_Credits__c = OrderFormLines.quantityOf(lines, 'Included Credits');
+        // What the customer has at one time: lines for different periods (a contract
+        // year each) are not added together.
+        Date termStart = row.Contract_Start_Date__c;
+        Date termEnd = row.Contract_End_Date__c;
+        row.Arvo_Seats__c = OrderFormLines.quantityOf(lines, 'Arvo Seats', termStart, termEnd);
+        row.Free_Seats__c = OrderFormLines.quantityOf(lines, 'Free Seats', termStart, termEnd);
+        row.Included_Credits__c = OrderFormLines.quantityOf(lines, 'Included Credits', termStart, termEnd);
         if (row.Free_Credits__c == null) {
             // Free_Credits__c is per year: a line counted per month / quarter / term
             // is annualised (a term figure needs the term), never copied as-is.
-            Decimal free;
+            List<Decimal> perYearByLine = new List<Decimal>();
             List<String> how = new List<String>();
             for (OrderFormLines.Line l : lines) {
-                if (l.product != 'Free Credits' || l.quantity == null) continue;
-                Decimal perYear = (l.period == null || l.period == 'year') ? l.quantity
+                Decimal perYear = (l.product != 'Free Credits' || l.quantity == null) ? null
+                    : (l.period == null || l.period == 'year') ? l.quantity
                     : creditsPerYear(l.quantity, l.period, row.Contract_Length_Months__c);
-                if (perYear == null) continue;
-                free = (free == null ? 0 : free) + perYear;
-                if (l.period != null && l.period != 'year') how.add(l.quantity + ' per ' + l.period);
+                perYearByLine.add(perYear);
+                if (perYear != null && l.period != null && l.period != 'year') how.add(l.quantity + ' per ' + l.period);
             }
+            Decimal free = OrderFormLines.mostAtOnce(lines, perYearByLine, termStart, termEnd);
             if (free != null) {
                 row.Free_Credits__c = free.setScale(0, RoundingMode.HALF_UP);
                 d.mark('Free_Credits', 'From the order form\'s free credits line'
@@ -1832,6 +1836,7 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         if (extractionIds == null || extractionIds.isEmpty()) return out;
         for (Order_Form_Extraction__c cur : [
             SELECT Id, Opportunity__c, Opportunity__r.Annual_Recurring_Revenue__c, Type__c, Contract_Length_Months__c,
+                   Contract_Start_Date__c, Contract_End_Date__c,
                    Annual_Recurring_Revenue__c, Incremental_ARR__c, Resulting_ARR__c, Free_Credits__c, Value_Basis__c,
                    License_Fees__c, Credit_Commit_Fee__c, Credits_Purchased__c, Credits_Added__c, Credits_Period__c,
                    Seat_Licenses__c, Seats_Added__c, Line_Items__c, Arvo_Seats__c, Free_Seats__c, Included_Credits__c,
@@ -1862,7 +1867,8 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
      */
     public static Order_Form_Extraction__c linesFrom(Id extractionId, Map<String, Object> reply) {
         Order_Form_Extraction__c cur = [
-            SELECT Id, Opportunity__c, Type__c, Contract_Length_Months__c, Annual_Recurring_Revenue__c,
+            SELECT Id, Opportunity__c, Type__c, Contract_Length_Months__c, Contract_Start_Date__c,
+                   Contract_End_Date__c, Annual_Recurring_Revenue__c,
                    Incremental_ARR__c, Resulting_ARR__c, Free_Credits__c, Value_Basis__c, License_Fees__c,
                    Credit_Commit_Fee__c, Credits_Purchased__c, Credits_Added__c, Credits_Period__c,
                    Seat_Licenses__c, Seats_Added__c
