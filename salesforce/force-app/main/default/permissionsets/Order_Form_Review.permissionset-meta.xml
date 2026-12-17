@@ -8,7 +8,7 @@
         <apexClass>OrderFormReviewAction</apexClass>
         <enabled>true</enabled>
     </classAccesses>
-    <description>Order form reviews and findings (accept or dismiss), extraction issues and full values, contract history and credit transition period, and deciding Contract Term Changes (accept or reject).</description>
+    <description>Order form reviews and findings (accept or dismiss), extraction issues and full values, order form lines and their dates, contract history and credit transition period, and deciding Contract Term Changes (accept or reject).</description>
     <fieldPermissions>
         <editable>false</editable>
         <field>Contract.Contract_History_Note__c</field>
@@ -376,6 +376,21 @@
     </fieldPermissions>
     <fieldPermissions>
         <editable>false</editable>
+        <field>Order_Form_Line__c.Dates_From__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
+        <field>Order_Form_Line__c.End_Date__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
+        <field>Order_Form_Line__c.Start_Date__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
         <field>Order_Form_Review_Finding__c.Applied__c</field>
         <readable>true</readable>
     </fieldPermissions>
@@ -689,6 +704,15 @@
         <allowRead>true</allowRead>
         <modifyAllRecords>false</modifyAllRecords>
         <object>Order_Form_Extraction__c</object>
+        <viewAllRecords>false</viewAllRecords>
+    </objectPermissions>
+    <objectPermissions>
+        <allowCreate>false</allowCreate>
+        <allowDelete>false</allowDelete>
+        <allowEdit>false</allowEdit>
+        <allowRead>true</allowRead>
+        <modifyAllRecords>false</modifyAllRecords>
+        <object>Order_Form_Line__c</object>
         <viewAllRecords>false</viewAllRecords>
     </objectPermissions>
     <objectPermissions>

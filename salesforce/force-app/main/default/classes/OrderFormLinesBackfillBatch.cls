@@ -12,14 +12,25 @@
  * A reply with no lines is saved only when every file was read; when a file had
  * to be left out the lines may be in it, so the row stays unread and a later
  * run tries again. An unusable reply also leaves it unread.
+ *
+ * Given extraction ids (scripts/apex/rereadOrderFormLines.apex), it re-reads the
+ * lines of exactly those extractions, read before or not - for a deal whose
+ * lines need the dates of a ramp from the paper. A re-read that finds no lines
+ * leaves the lines already there.
  */
 public with sharing class OrderFormLinesBackfillBatch implements Database.Batchable<SObject>, Database.AllowsCallouts, Database.Stateful {
 
     private final String prompt;
+    private final Set<Id> only;   // re-read the lines of exactly these extractions
     private Map<String, Integer> outcomes = new Map<String, Integer>();
 
     public OrderFormLinesBackfillBatch() {
+        this(null);
+    }
+
+    public OrderFormLinesBackfillBatch(Set<Id> extractionIds) {
         this.prompt = linesPrompt();
+        this.only = extractionIds;
     }
 
     /** The current order form extractions whose lines have not been read. */
@@ -40,6 +51,10 @@ public with sharing class OrderFormLinesBackfillBatch implements Database.Batcha
     }
 
     public Database.QueryLocator start(Database.BatchableContext bc) {
+        if (only != null) {
+            Set<Id> ids = only;
+            return Database.getQueryLocator([SELECT Id, Opportunity__c FROM Order_Form_Extraction__c WHERE Id IN :ids]);
+        }
         return Database.getQueryLocator('SELECT Id, Opportunity__c FROM Order_Form_Extraction__c ' + TARGET_WHERE
             + ' ORDER BY Opportunity__r.CloseDate DESC NULLS LAST');
     }
@@ -66,6 +81,10 @@ public with sharing class OrderFormLinesBackfillBatch implements Database.Batcha
         List<Order_Form_Extraction__c> updates = new List<Order_Form_Extraction__c>();
         for (Id rowId : replies.keySet()) {
             Order_Form_Extraction__c u = OrderFormExtractionJob.linesFrom(rowId, replies.get(rowId));
+            if (u.Line_Items__c == null && only != null) {
+                note('kept as they were: the re-read found no lines');
+                continue;
+            }
             if (u.Line_Items__c == null && partial.get(rowId)) {
                 note('left unread: no lines found, but files were left out');
                 continue;

@@ -192,6 +192,165 @@ private class OrderFormLinesTest {
         System.assertEquals(0, [SELECT COUNT() FROM Order_Form_Line__c WHERE Extraction__c = :row.Id]);
     }
 
+    private static Map<String, Object> dated(Map<String, Object> l, String startDate, String endDate, String quote) {
+        l.put('start_date', startDate);
+        l.put('end_date', endDate);
+        l.put('quote', quote);
+        return l;
+    }
+
+    // TD's two-year order form: 873 users for contract year 1, 64 more charged for nine
+    // of its twelve months, every user repriced for contract year 2, hosting throughout.
+    // Each line carries the period it covers - the paper's own dates, else the contract
+    // year its wording names, else the contract term.
+    @isTest
+    static void linesCarryThePeriodTheyCover() {
+        Date termStart = Date.newInstance(2026, 12, 30);
+        Date termEnd = Date.newInstance(2028, 12, 29);
+        List<OrderFormLines.Line> lines = OrderFormLines.parse(new List<Object>{
+            dated(line('Rogo Seats', 'Platform Fee (Analysts)', 873, 1100, 960300, 'Annual'), null, null,
+                '873 users x $1,100 per user per year = $960,300.00, 12 months Contract Year 1'),
+            dated(line('Rogo Seats', 'Platform Fee (UK/Europe and APAC team)', 64, 1100, 52800, 'Annual'),
+                '2027-04-01', '2027-12-29', '64 users x $1,100 per user per year x (9/12) months = $52,800.00'),
+            dated(line('Rogo Seats', 'Platform Fee (All paid Authorized Users) Contract Year 2', 1429, 1144, 1634776, 'Annual'),
+                '', 'TBD', '1,429 users x $1,144 per user per year = $1,634,776.00'),
+            dated(line('Hosting', 'Hosting Fee', 1, null, 100000, 'Annual'), null, null,
+                'Hosting Fee: USD $100,000.00 per Contract Year for a single-tenant deployment'),
+            dated(line('Professional Services', 'Implementation', null, null, 25000, 'One-time'), null, null,
+                'One-time implementation fee'),
+            dated(line('Free Credits', 'Complimentary Credits', 21960000, null, null, null), '2026-12-30', null,
+                'complimentary Credits from December 30, 2026'),
+            dated(line('Rogo Seats', 'Platform Fee', 5, null, 5000, 'Annual'), '2028-01-01', '2027-01-01', null)
+        }, 24);
+        System.assertEquals('2027-04-01', lines[1].startDate);
+        System.assertEquals('2027-12-29', lines[1].endDate);
+        System.assertEquals(null, lines[2].startDate, 'An empty date is no date');
+        System.assertEquals(null, lines[2].endDate, 'Not a date: ignored');
+        System.assertEquals(null, lines[6].startDate, 'A start after its end is not kept');
+        System.assertEquals(null, lines[6].endDate);
+
+        OrderFormLines.Span yearOne = OrderFormLines.spanOf(lines[0], termStart, termEnd);
+        System.assertEquals(termStart, yearOne.startDate);
+        System.assertEquals(Date.newInstance(2027, 12, 29), yearOne.endDate);
+        System.assertEquals(OrderFormLines.FROM_YEAR, yearOne.source, 'From the contract year the quote names');
+
+        OrderFormLines.Span ramp = OrderFormLines.spanOf(lines[1], termStart, termEnd);
+        System.assertEquals(Date.newInstance(2027, 4, 1), ramp.startDate);
+        System.assertEquals(Date.newInstance(2027, 12, 29), ramp.endDate);
+        System.assertEquals(OrderFormLines.FROM_PAPER, ramp.source);
+
+        OrderFormLines.Span yearTwo = OrderFormLines.spanOf(lines[2], termStart, termEnd);
+        System.assertEquals(Date.newInstance(2027, 12, 30), yearTwo.startDate);
+        System.assertEquals(termEnd, yearTwo.endDate);
+        System.assertEquals(OrderFormLines.FROM_YEAR, yearTwo.source);
+
+        OrderFormLines.Span hosting = OrderFormLines.spanOf(lines[3], termStart, termEnd);
+        System.assertEquals(termStart, hosting.startDate, '"per Contract Year" names no year: the whole term');
+        System.assertEquals(termEnd, hosting.endDate);
+        System.assertEquals(OrderFormLines.FROM_TERM, hosting.source);
+
+        OrderFormLines.Span once = OrderFormLines.spanOf(lines[4], termStart, termEnd);
+        System.assertEquals(null, once.startDate, 'A one-time fee has no period unless the paper gives one');
+        System.assertEquals(null, once.source);
+
+        OrderFormLines.Span openEnded = OrderFormLines.spanOf(lines[5], termStart, termEnd);
+        System.assertEquals(termStart, openEnded.startDate);
+        System.assertEquals(termEnd, openEnded.endDate, 'The side the paper leaves open is the contract\'s');
+        System.assertEquals(OrderFormLines.FROM_PAPER, openEnded.source);
+
+        // An amendment part-way through a contract year cannot place "Contract Year 2".
+        OrderFormLines.Span midYear = OrderFormLines.spanOf(lines[2], Date.newInstance(2027, 3, 15), termEnd);
+        System.assertEquals(null, midYear.startDate);
+        System.assertEquals(null, midYear.source);
+
+        // No contract dates on the extraction: no dates on the line.
+        System.assertEquals(null, OrderFormLines.spanOf(lines[3], null, null).source);
+
+        // The dates survive being stored; lines stored before they existed still load.
+        List<OrderFormLines.Line> stored = OrderFormLines.fromJson(OrderFormLines.toJson(lines));
+        System.assertEquals(7, stored.size());
+        System.assertEquals('2027-04-01', stored[1].startDate);
+        List<OrderFormLines.Line> older = OrderFormLines.fromJson('[{"unitPrice":null,"recurring":true,"quote":"Platform Fee",'
+            + '"quantity":10,"product":"Rogo Seats","period":null,"note":null,"lineNo":1,"label":"Platform Fee",'
+            + '"creditsPerSeat":null,"change":null,"basis":"Annual","annualAmount":50000.00,"amount":50000}]');
+        System.assertEquals(1, older.size());
+        System.assertEquals(null, older[0].startDate);
+        System.assertEquals(OrderFormLines.FROM_TERM, OrderFormLines.spanOf(older[0], termStart, termEnd).source);
+
+        // "per year 2 users" and a calendar year are not a contract year; two years named is none.
+        OrderFormLines.Line worded = new OrderFormLines.Line();
+        worded.quote = '$7,500 per user per year 2 users';
+        System.assertEquals(null, OrderFormLines.contractYear(worded));
+        worded.quote = 'Platform Fee for Year 2027';
+        System.assertEquals(null, OrderFormLines.contractYear(worded));
+        worded.quote = 'Year 1: $81,000; Year 2: $89,000';
+        System.assertEquals(null, OrderFormLines.contractYear(worded));
+        worded.quote = 'fees for the second contract year';
+        System.assertEquals(2, OrderFormLines.contractYear(worded));
+    }
+
+    @isTest
+    static void lineRecordsCarryDatesAndFollowTheContract() {
+        Opportunity opp = new Opportunity(Name = 'Lines Dates', StageName = '4 - Proposal', CloseDate = Date.today());
+        insert opp;
+        Order_Form_Extraction__c row = new Order_Form_Extraction__c(Opportunity__c = opp.Id, Extraction_Status__c = 'Success',
+            Contract_Start_Date__c = Date.newInstance(2026, 12, 30), Contract_End_Date__c = Date.newInstance(2028, 12, 29),
+            Line_Items__c = OrderFormLines.toJson(OrderFormLines.parse(new List<Object>{
+                line('Rogo Seats', 'Platform Fee Contract Year 2', 1429, 1144, 1634776, 'Annual'),
+                dated(line('Rogo Seats', 'Platform Fee (UK team)', 64, 1100, 52800, 'Annual'), '2027-04-01', '2027-12-29',
+                    '64 users x $1,100 per user per year x (9/12) months = $52,800.00'),
+                line('Hosting', 'Hosting Fee', 1, null, 100000, 'Annual') }, 24)));
+        insert row;
+
+        List<Order_Form_Line__c> recs = [
+            SELECT Start_Date__c, End_Date__c, Dates_From__c FROM Order_Form_Line__c
+            WHERE Extraction__c = :row.Id ORDER BY Line_Number__c
+        ];
+        System.assertEquals(3, recs.size());
+        System.assertEquals(Date.newInstance(2027, 12, 30), recs[0].Start_Date__c);
+        System.assertEquals(Date.newInstance(2028, 12, 29), recs[0].End_Date__c);
+        System.assertEquals('Contract year', recs[0].Dates_From__c);
+        System.assertEquals(Date.newInstance(2027, 4, 1), recs[1].Start_Date__c);
+        System.assertEquals(Date.newInstance(2027, 12, 29), recs[1].End_Date__c);
+        System.assertEquals('Order form', recs[1].Dates_From__c);
+        System.assertEquals(Date.newInstance(2026, 12, 30), recs[2].Start_Date__c);
+        System.assertEquals(Date.newInstance(2028, 12, 29), recs[2].End_Date__c);
+        System.assertEquals('Contract term', recs[2].Dates_From__c);
+
+        // The contract end is corrected: lines on the term follow it, the paper's dates stay.
+        row.Contract_End_Date__c = Date.newInstance(2029, 12, 29);
+        update row;
+        recs = [
+            SELECT Start_Date__c, End_Date__c, Dates_From__c FROM Order_Form_Line__c
+            WHERE Extraction__c = :row.Id ORDER BY Line_Number__c
+        ];
+        System.assertEquals(3, recs.size(), 'Updated in place');
+        System.assertEquals(Date.newInstance(2028, 12, 29), recs[0].End_Date__c, 'Contract year 2 of three');
+        System.assertEquals(Date.newInstance(2027, 12, 29), recs[1].End_Date__c);
+        System.assertEquals(Date.newInstance(2029, 12, 29), recs[2].End_Date__c);
+
+        // Lines saved before they carried dates: the batch fills them from what is stored.
+        for (Order_Form_Line__c rec : recs) {
+            rec.Start_Date__c = null;
+            rec.End_Date__c = null;
+            rec.Dates_From__c = null;
+        }
+        update recs;
+        Test.startTest();
+        Database.executeBatch(new OrderFormLineDatesBatch());
+        Test.stopTest();
+        recs = [
+            SELECT Start_Date__c, End_Date__c, Dates_From__c FROM Order_Form_Line__c
+            WHERE Extraction__c = :row.Id ORDER BY Line_Number__c
+        ];
+        System.assertEquals('Contract year', recs[0].Dates_From__c);
+        System.assertEquals(Date.newInstance(2027, 12, 30), recs[0].Start_Date__c);
+        System.assertEquals(Date.newInstance(2027, 4, 1), recs[1].Start_Date__c);
+        System.assertEquals('Order form', recs[1].Dates_From__c);
+        System.assertEquals(Date.newInstance(2029, 12, 29), recs[2].End_Date__c);
+        System.assertEquals(0, OrderFormLines.redate(new Set<Id>{ row.Id }), 'Nothing left to change');
+    }
+
     // Replies with the given lines and keeps the request it was sent.
     private class LinesMock implements HttpCalloutMock {
         List<Object> items;
@@ -251,5 +410,53 @@ private class OrderFormLinesTest {
         String systemPrompt = (String) ((Map<String, Object>) JSON.deserializeUntyped(mock.requestBody)).get('system');
         System.assert(systemPrompt.contains('LINE ITEMS:') && systemPrompt.contains('"Line_Items"'), systemPrompt);
         System.assert(!systemPrompt.contains('CREDIT ROLLOVER:'), 'A focused prompt, not the full extraction');
+        System.assert(systemPrompt.contains('"start_date"') && systemPrompt.contains('start_date / end_date'),
+            'The focused read asks for each line\'s own dates');
+    }
+
+    // A deal whose lines were read before lines carried dates: re-reading the chosen
+    // extraction takes a ramp's dates from the paper and replaces its lines.
+    @isTest
+    static void rereadTakesARampsDatesFromThePaper() {
+        Account a = new Account(Name = 'Lines Reread Co');
+        insert a;
+        Opportunity opp = new Opportunity(Name = 'Lines Reread', StageName = 'Closed Won', CloseDate = Date.today().addDays(-10),
+            AccountId = a.Id, Type = 'New Business');
+        insert opp;
+        Order_Form_Extraction__c row = new Order_Form_Extraction__c(Opportunity__c = opp.Id, Extraction_Status__c = 'Success',
+            Is_Current__c = true, Type__c = 'New Business', Annual_Recurring_Revenue__c = 1013100, License_Fees__c = 1013100,
+            Contract_Length_Months__c = 12, Contract_Start_Date__c = Date.newInstance(2026, 12, 30),
+            Contract_End_Date__c = Date.newInstance(2027, 12, 29), Extracted_At__c = System.now().addDays(-5),
+            Lines_Read_At__c = System.now().addDays(-5),
+            Line_Items__c = OrderFormLines.toJson(OrderFormLines.parse(new List<Object>{
+                line('Rogo Seats', 'Platform Fee', 937, null, 1013100, 'Annual') }, 12)));
+        insert row;
+        insert new ContentVersion(Title = 'Order Form', PathOnClient = 'Order Form.pdf',
+            VersionData = Blob.valueOf('%PDF-1.4 fake bytes for unit test'), FirstPublishLocationId = opp.Id);
+        System.assertEquals(0, OrderFormLinesBackfillBatch.countTargets(), 'Already read: the backfill would skip it');
+        System.assertEquals(1, [SELECT COUNT() FROM Order_Form_Line__c WHERE Extraction__c = :row.Id]);
+
+        Test.setMock(HttpCalloutMock.class, new LinesMock(new List<Object>{
+            line('Rogo Seats', 'Platform Fee (Analysts)', 873, 1100, 960300, 'Annual'),
+            dated(line('Rogo Seats', 'Platform Fee (UK team)', 64, 1100, 52800, 'Annual'), '2027-04-01', '2027-12-29',
+                '64 users x $1,100 per user per year x (9/12) months = $52,800.00') }));
+
+        Test.startTest();
+        Database.executeBatch(new OrderFormLinesBackfillBatch(new Set<Id>{ row.Id }), 1);
+        Test.stopTest();
+
+        List<Order_Form_Line__c> recs = [
+            SELECT Quantity__c, Start_Date__c, End_Date__c, Dates_From__c FROM Order_Form_Line__c
+            WHERE Extraction__c = :row.Id ORDER BY Line_Number__c
+        ];
+        System.assertEquals(2, recs.size(), 'The re-read replaces the lines');
+        System.assertEquals(873, recs[0].Quantity__c);
+        System.assertEquals(Date.newInstance(2026, 12, 30), recs[0].Start_Date__c);
+        System.assertEquals('Contract term', recs[0].Dates_From__c);
+        System.assertEquals(Date.newInstance(2027, 4, 1), recs[1].Start_Date__c);
+        System.assertEquals(Date.newInstance(2027, 12, 29), recs[1].End_Date__c);
+        System.assertEquals('Order form', recs[1].Dates_From__c);
+        System.assertEquals(1013100, [SELECT License_Fees__c FROM Order_Form_Extraction__c WHERE Id = :row.Id].License_Fees__c,
+            'Nothing else on the row changes');
     }
 }

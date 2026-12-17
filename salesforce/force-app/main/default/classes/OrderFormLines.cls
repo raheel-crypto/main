@@ -9,6 +9,12 @@
  * Order_Form_Extraction__c trigger - keeps one Order_Form_Line__c per line, so
  * every path that writes an extraction (reads, reruns, refreshes, the
  * large-document script, backfills) gets its lines the same way.
+ *
+ * Each line record also carries the period it covers (Start_Date__c,
+ * End_Date__c) and where those dates come from (Dates_From__c): the line's own
+ * dates when the order form gives it a period inside the term (a ramp, a
+ * contract year), else the contract year its wording names, else the contract
+ * term - spanOf().
  */
 public with sharing class OrderFormLines {
 
@@ -25,6 +31,12 @@ public with sharing class OrderFormLines {
     // Recurring lines outside the licence fee, credit commitment and hosting -
     // part of the stated recurring total that those three fields do not hold.
     public static final Set<String> OTHER_RECURRING = new Set<String>{ 'Arvo Seats', 'Data Connection', 'Other' };
+    // Where a line's dates come from (Order_Form_Line__c.Dates_From__c).
+    public static final String FROM_PAPER = 'Order form';
+    public static final String FROM_YEAR = 'Contract year';
+    public static final String FROM_TERM = 'Contract term';
+    // Charged once: no period of their own unless the paper gives one.
+    private static final Set<String> ONE_TIME_PRODUCTS = new Set<String>{ 'Professional Services', 'True-Up' };
 
     public class Line {
         public Integer lineNo;
@@ -41,6 +53,10 @@ public with sharing class OrderFormLines {
         public Boolean recurring;
         public String quote;
         public String note;
+        // The line's own dates (YYYY-MM-DD), only when the paper gives the line a
+        // period inside the term. The dates on its record come from spanOf().
+        public String startDate;
+        public String endDate;
     }
 
     /**
@@ -68,6 +84,12 @@ public with sharing class OrderFormLines {
             l.change = mapChange(str(m.get('change')));
             l.creditsPerSeat = num(m.get('credits_per_seat'));
             l.quote = text(m.get('quote'), 2000);
+            l.startDate = isoDay(m.get('start_date'));
+            l.endDate = isoDay(m.get('end_date'));
+            if (l.startDate != null && l.endDate != null && l.startDate.compareTo(l.endDate) > 0) {
+                l.startDate = null;
+                l.endDate = null;
+            }
             annualise(l, termMonths);
             out.add(l);
         }
@@ -275,27 +297,199 @@ public with sharing class OrderFormLines {
         return l;
     }
 
+    // ===== The period a line covers =====
+
+    public class Span {
+        public Date startDate;
+        public Date endDate;
+        public String source;   // FROM_PAPER, FROM_YEAR or FROM_TERM; null when the line has no period
+    }
+
+    // "Contract Year 2", "Year 2" (never "per year 2 users" or "Year 2027"), "second contract year".
+    private static final Pattern YEAR_NAMED = Pattern.compile(
+        '(?i)(?:\\bcontract\\s+year\\s*|(?<!\\bper\\s)(?<!\\beach\\s)(?<!\\ba\\s)\\byear\\s*)'
+        + '(1|2|3|4|5|one|two|three|four|five)\\b(?![,.]\\d|-time)'
+        + '|\\b(first|second|third|fourth|fifth)\\s+(?:contract\\s+)?year\\b');
+    private static final Map<String, Integer> YEAR_WORDS = new Map<String, Integer>{
+        '1' => 1, 'one' => 1, 'first' => 1, '2' => 2, 'two' => 2, 'second' => 2, '3' => 3, 'three' => 3, 'third' => 3,
+        '4' => 4, 'four' => 4, 'fourth' => 4, '5' => 5, 'five' => 5, 'fifth' => 5
+    };
+
+    /**
+     * The period a line covers, for its record:
+     *  - the line's own dates, when the read took them from the order form (a side
+     *    the paper leaves open is the contract's);
+     *  - else the contract year its label or quote names ("12 months Contract Year
+     *    2"), when the term is a whole number of years from the contract start;
+     *  - else the contract term.
+     * No dates for a one-time charge the paper does not date, for a contract year
+     * the term cannot place (an amendment part-way through a year), or when the
+     * extraction has no contract dates.
+     */
+    public static Span spanOf(Line l, Date termStart, Date termEnd) {
+        Span s = new Span();
+        Date ownStart = toDate(l.startDate);
+        Date ownEnd = toDate(l.endDate);
+        if (ownStart != null || ownEnd != null) {
+            s.startDate = ownStart != null ? ownStart : termStart;
+            s.endDate = ownEnd != null ? ownEnd : termEnd;
+            // A contract date that contradicts the paper's side is dropped, not kept.
+            if (s.startDate != null && s.endDate != null && s.startDate > s.endDate) {
+                if (ownStart == null) s.startDate = null; else s.endDate = null;
+            }
+            s.source = FROM_PAPER;
+            return s;
+        }
+        Integer year = contractYear(l);
+        if (year != null) {
+            Integer years = wholeYears(termStart, termEnd);
+            if (years != null && year <= years) {
+                Date yearEnd = termStart.addYears(year).addDays(-1);
+                s.startDate = termStart.addYears(year - 1);
+                s.endDate = (year == years || yearEnd > termEnd) ? termEnd : yearEnd;
+                s.source = FROM_YEAR;
+                return s;
+            }
+            if (termStart != null && termEnd != null && termStart.daysBetween(termEnd) > 366) return s;
+        }
+        if (l.basis == 'One-time' || ONE_TIME_PRODUCTS.contains(l.product)) return s;
+        if (termStart == null && termEnd == null) return s;
+        s.startDate = termStart;
+        s.endDate = termEnd;
+        s.source = FROM_TERM;
+        return s;
+    }
+
+    /** The one contract year (1-5) a line names - in its label, else in its quote; null when none or several. */
+    @TestVisible
+    private static Integer contractYear(Line l) {
+        Integer inLabel = yearNamed(l.label);
+        return inLabel != null ? inLabel : yearNamed(l.quote);
+    }
+
+    private static Integer yearNamed(String wording) {
+        if (String.isBlank(wording)) return null;
+        Matcher m = YEAR_NAMED.matcher(wording);
+        Integer found;
+        while (m.find()) {
+            String word = m.group(1) != null ? m.group(1) : m.group(2);
+            Integer n = word == null ? null : YEAR_WORDS.get(word.toLowerCase());
+            if (n == null) continue;
+            if (found != null && found != n) return null;
+            found = n;
+        }
+        return found;
+    }
+
+    // The number of whole years in the term (start to the day before its
+    // anniversary, give or take a day); null when it is not a whole number.
+    private static Integer wholeYears(Date termStart, Date termEnd) {
+        if (termStart == null || termEnd == null) return null;
+        for (Integer k = 1; k <= 5; k++) {
+            if (Math.abs(termStart.addYears(k).addDays(-1).daysBetween(termEnd)) <= 1) return k;
+        }
+        return null;
+    }
+
+    private static Date toDate(String iso) {
+        if (String.isBlank(iso)) return null;
+        try {
+            return Date.valueOf(iso);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // A date as the read gave it, kept only when it is a real YYYY-MM-DD day.
+    private static String isoDay(Object v) {
+        String s = str(v);
+        if (s == null || !Pattern.matches('\\d{4}-\\d{2}-\\d{2}.*', s)) return null;
+        s = s.left(10);
+        return toDate(s) == null ? null : s;
+    }
+
     // ===== Keeping Order_Form_Line__c in step (Order_Form_Extraction__c trigger) =====
 
     public static void sync(List<Order_Form_Extraction__c> rows, Map<Id, Order_Form_Extraction__c> oldMap) {
         Map<Id, List<Line>> linesByRow = new Map<Id, List<Line>>();
+        Map<Id, Order_Form_Extraction__c> terms = new Map<Id, Order_Form_Extraction__c>();
+        List<Order_Form_Extraction__c> moved = new List<Order_Form_Extraction__c>();
         for (Order_Form_Extraction__c r : rows) {
-            String before = (oldMap == null || !oldMap.containsKey(r.Id)) ? null : oldMap.get(r.Id).Line_Items__c;
+            Order_Form_Extraction__c old = (oldMap == null || !oldMap.containsKey(r.Id)) ? null : oldMap.get(r.Id);
+            String before = old == null ? null : old.Line_Items__c;
             if (oldMap == null && String.isBlank(r.Line_Items__c)) continue;
-            if (oldMap != null && r.Line_Items__c == before) continue;
+            if (oldMap != null && r.Line_Items__c == before) {
+                // The same lines under contract dates that moved: their dates follow.
+                if (old != null && String.isNotBlank(r.Line_Items__c)
+                        && (r.Contract_Start_Date__c != old.Contract_Start_Date__c
+                            || r.Contract_End_Date__c != old.Contract_End_Date__c)) {
+                    moved.add(r);
+                }
+                continue;
+            }
             linesByRow.put(r.Id, fromJson(r.Line_Items__c));
+            terms.put(r.Id, r);
         }
+        if (!moved.isEmpty()) redateRecords(moved);
         if (linesByRow.isEmpty()) return;
         List<Order_Form_Line__c> stale = [SELECT Id FROM Order_Form_Line__c WHERE Extraction__c IN :linesByRow.keySet()];
         if (!stale.isEmpty()) delete stale;
         List<Order_Form_Line__c> fresh = new List<Order_Form_Line__c>();
         for (Id rowId : linesByRow.keySet()) {
-            for (Line l : linesByRow.get(rowId)) fresh.add(toRecord(rowId, l));
+            Order_Form_Extraction__c term = terms.get(rowId);
+            for (Line l : linesByRow.get(rowId)) {
+                fresh.add(toRecord(rowId, l, spanOf(l, term.Contract_Start_Date__c, term.Contract_End_Date__c)));
+            }
         }
         if (!fresh.isEmpty()) insert fresh;
     }
 
-    private static Order_Form_Line__c toRecord(Id rowId, Line l) {
+    /**
+     * Set the dates on the line records of these extractions from what is stored -
+     * each extraction's lines and its contract dates. No re-reading. Returns the
+     * number of line records changed. (OrderFormLineDatesBatch, for lines written
+     * before they carried dates.)
+     */
+    public static Integer redate(Set<Id> extractionIds) {
+        if (extractionIds == null || extractionIds.isEmpty()) return 0;
+        return redateRecords([
+            SELECT Id, Line_Items__c, Contract_Start_Date__c, Contract_End_Date__c
+            FROM Order_Form_Extraction__c WHERE Id IN :extractionIds
+        ]);
+    }
+
+    private static Integer redateRecords(List<Order_Form_Extraction__c> rows) {
+        Map<Id, Order_Form_Extraction__c> byId = new Map<Id, Order_Form_Extraction__c>();
+        Map<Id, Map<Integer, Line>> byNumber = new Map<Id, Map<Integer, Line>>();
+        for (Order_Form_Extraction__c r : rows) {
+            Map<Integer, Line> numbered = new Map<Integer, Line>();
+            for (Line l : fromJson(r.Line_Items__c)) if (l.lineNo != null) numbered.put(l.lineNo, l);
+            if (numbered.isEmpty()) continue;
+            byId.put(r.Id, r);
+            byNumber.put(r.Id, numbered);
+        }
+        if (byId.isEmpty()) return 0;
+        List<Order_Form_Line__c> changed = new List<Order_Form_Line__c>();
+        for (Order_Form_Line__c rec : [
+            SELECT Id, Extraction__c, Line_Number__c, Start_Date__c, End_Date__c, Dates_From__c
+            FROM Order_Form_Line__c WHERE Extraction__c IN :byId.keySet()
+        ]) {
+            if (rec.Line_Number__c == null) continue;
+            Line l = byNumber.get(rec.Extraction__c).get(rec.Line_Number__c.intValue());
+            if (l == null) continue;
+            Order_Form_Extraction__c term = byId.get(rec.Extraction__c);
+            Span s = spanOf(l, term.Contract_Start_Date__c, term.Contract_End_Date__c);
+            if (rec.Start_Date__c == s.startDate && rec.End_Date__c == s.endDate && rec.Dates_From__c == s.source) continue;
+            rec.Start_Date__c = s.startDate;
+            rec.End_Date__c = s.endDate;
+            rec.Dates_From__c = s.source;
+            changed.add(rec);
+        }
+        if (!changed.isEmpty()) update changed;
+        return changed.size();
+    }
+
+    private static Order_Form_Line__c toRecord(Id rowId, Line l, Span s) {
         return new Order_Form_Line__c(
             Extraction__c = rowId,
             Line_Number__c = l.lineNo,
@@ -306,6 +500,9 @@ public with sharing class OrderFormLines {
             Amount__c = l.amount,
             Basis__c = l.basis,
             Period__c = l.period,
+            Start_Date__c = s.startDate,
+            End_Date__c = s.endDate,
+            Dates_From__c = s.source,
             Change__c = l.change,
             Credits_Per_Seat__c = l.creditsPerSeat,
             Annual_Amount__c = l.annualAmount,

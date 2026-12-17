@@ -164,7 +164,7 @@ public with sharing class OrderFormOutputSchema {
             return arr(obj(new Map<String, Object>{
                 'product' => en(LINE_PRODUCTS), 'label' => str(), 'quantity' => str(), 'unit_price' => str(),
                 'amount' => str(), 'basis' => en(LINE_BASES), 'period' => en(LINE_PERIODS), 'change' => en(LINE_CHANGES),
-                'credits_per_seat' => str(), 'quote' => str()
+                'credits_per_seat' => str(), 'start_date' => str(), 'end_date' => str(), 'quote' => str()
             }));
         }
         if (key == 'Sub_Processor_List') {
