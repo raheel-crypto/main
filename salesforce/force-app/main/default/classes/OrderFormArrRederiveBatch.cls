@@ -271,8 +271,10 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
 
     // The stored reply through the current code, against the prior position the row was
     // saved with (its prior ARR; its seat base where a prior paper gave it) and its saved
-    // lines. Null when it cannot be re-read.
-    private static Order_Form_Extraction__c rederive(Order_Form_Extraction__c r) {
+    // lines. Null when it cannot be re-read. The row needs Opportunity__c, Raw_Response__c,
+    // Base_ARR__c, Seats_Added__c, Resulting_Seats__c, Extract_Evidence__c and Line_Items__c.
+    // Shared with OrderFormCreditRateBackfillBatch.
+    public static Order_Form_Extraction__c rederive(Order_Form_Extraction__c r) {
         if (String.isBlank(r.Raw_Response__c)) return null;
         Decimal seatBase = savedSeatBase(r);
         OrderFormExtractionJob.pinnedPrior = (r.Base_ARR__c == null && seatBase == null)
@@ -306,8 +308,7 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
 
     // The rewritten fields' notes from the fresh read, on top of the saved evidence. A
     // saved note the fresh read no longer makes (a computed one) is dropped with it.
-    @TestVisible
-    private static String mergeEvidence(String saved, String fresh, Set<String> keys) {
+    public static String mergeEvidence(String saved, String fresh, Set<String> keys) {
         Map<String, Object> out;
         try {
             out = String.isBlank(saved) ? new Map<String, Object>() : (Map<String, Object>) JSON.deserializeUntyped(saved);

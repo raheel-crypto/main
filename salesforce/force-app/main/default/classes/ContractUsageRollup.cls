@@ -138,27 +138,7 @@ public with sharing class ContractUsageRollup implements Database.Batchable<SObj
      * Returns the number of contracts updated.
      */
     public static Integer refresh(Set<Id> contractIds) {
-        if (contractIds == null || contractIds.isEmpty()) return 0;
-        Map<Id, List<Order_Form_Extraction__c>> dealsByContract = new Map<Id, List<Order_Form_Extraction__c>>();
-        Set<String> seen = new Set<String>();
-        for (Order_Form_Extraction__c r : [
-            SELECT Applied_Contract__c, Opportunity__c, Opportunity__r.Name, Opportunity__r.Type,
-                   Opportunity__r.CloseDate, Opportunity__r.CreatedDate,
-                   Extraction_Status__c, Type__c, Extracted_At__c, Package_Tier__c, Unlimited_Lite__c,
-                   Free_Max_Mid_Credits__c, Free_Max_Mid_Amount__c, Free_Tier_Retained__c, Overage_Rate__c,
-                   Credit_Rate__c, Credits_Per_Year__c, Credits_Added__c, Credits_Period__c, Contract_Length_Months__c
-            FROM Order_Form_Extraction__c
-            WHERE Applied_Contract__c IN :contractIds
-              AND Extraction_Status__c IN ('Success', 'Incomplete', 'No Order Form')
-            ORDER BY Opportunity__c, Is_Current__c DESC, Extracted_At__c DESC NULLS LAST
-        ]) {
-            String key = r.Applied_Contract__c + ':' + (r.Opportunity__c != null ? (String) r.Opportunity__c : (String) r.Id);
-            if (seen.contains(key)) continue;
-            seen.add(key);
-            if (!dealsByContract.containsKey(r.Applied_Contract__c))
-                dealsByContract.put(r.Applied_Contract__c, new List<Order_Form_Extraction__c>());
-            dealsByContract.get(r.Applied_Contract__c).add(r);
-        }
+        Map<Id, List<Order_Form_Extraction__c>> dealsByContract = dealRows(contractIds);
         if (dealsByContract.isEmpty()) return 0;
 
         List<Contract> updates = new List<Contract>();
@@ -179,6 +159,35 @@ public with sharing class ContractUsageRollup implements Database.Batchable<SObj
         }
         if (!updates.isEmpty()) update updates;
         return updates.size();
+    }
+
+    /**
+     * The rows fold() works from, per contract: one per deal applied to it - the
+     * current one, else the latest. Empty when none.
+     */
+    public static Map<Id, List<Order_Form_Extraction__c>> dealRows(Set<Id> contractIds) {
+        Map<Id, List<Order_Form_Extraction__c>> dealsByContract = new Map<Id, List<Order_Form_Extraction__c>>();
+        if (contractIds == null || contractIds.isEmpty()) return dealsByContract;
+        Set<String> seen = new Set<String>();
+        for (Order_Form_Extraction__c r : [
+            SELECT Applied_Contract__c, Opportunity__c, Opportunity__r.Name, Opportunity__r.Type,
+                   Opportunity__r.CloseDate, Opportunity__r.CreatedDate,
+                   Extraction_Status__c, Type__c, Extracted_At__c, Package_Tier__c, Unlimited_Lite__c,
+                   Free_Max_Mid_Credits__c, Free_Max_Mid_Amount__c, Free_Tier_Retained__c, Overage_Rate__c,
+                   Credit_Rate__c, Credits_Per_Year__c, Credits_Added__c, Credits_Period__c, Contract_Length_Months__c
+            FROM Order_Form_Extraction__c
+            WHERE Applied_Contract__c IN :contractIds
+              AND Extraction_Status__c IN ('Success', 'Incomplete', 'No Order Form')
+            ORDER BY Opportunity__c, Is_Current__c DESC, Extracted_At__c DESC NULLS LAST
+        ]) {
+            String key = r.Applied_Contract__c + ':' + (r.Opportunity__c != null ? (String) r.Opportunity__c : (String) r.Id);
+            if (seen.contains(key)) continue;
+            seen.add(key);
+            if (!dealsByContract.containsKey(r.Applied_Contract__c))
+                dealsByContract.put(r.Applied_Contract__c, new List<Order_Form_Extraction__c>());
+            dealsByContract.get(r.Applied_Contract__c).add(r);
+        }
+        return dealsByContract;
     }
 
     // ----- Backfill: recompute every contract that has applied extractions -----

@@ -1324,6 +1324,9 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
     public static final String SOLD_WITH_RENEWAL = 'Not set: sold with the renewal';
     // How the notes name a prior paper. OrderFormArrRederiveBatch reads it in saved notes.
     public static final String PRIOR_PAPER = 'prior paper (';
+    // The start of the note where no credit rate is worked out because one fee buys the
+    // seats and the credits that come with them. OrderFormCreditRateBackfillBatch reads it.
+    public static final String CREDITS_WITH_SEATS = 'Not derived: the credits come with the seats';
 
     // Re-derivation only (OrderFormArrRederiveBatch): the prior position an extraction
     // was saved against - its prior ARR, and its seat base where that came from a prior
@@ -2570,17 +2573,20 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             }
         }
 
-        // Effective committed price per credit, when the paper doesn't state one.
+        // Committed price per credit, when the paper doesn't state one and prices its
+        // credits on their own (not where they come with the seats - see below).
         if (row.Credit_Rate__c == null) {
             Decimal fee = (row.License_Fees__c != null) ? row.License_Fees__c : totalStated;
             Decimal credits = row.Credits_Purchased__c;
             String period = row.Credits_Period__c;
             Decimal incCredits = row.Credits_Added__c;   // stated or derived above; null off amendments
+            Boolean feeIsChange = false;
             if (incStated != null && (fee == null || (credits == null && incCredits != null))) {
                 // The paper prices only the change (Lazard FA: "$316,350 per year for
                 // the Credit Allocation"): pair that fee with the credits it buys -
                 // the increment when known, else the paper's own credit figure.
                 fee = incStated;
+                feeIsChange = true;
                 if (incCredits != null) credits = incCredits;
             }
             // Cantor: "Credit Commitment: USD $410,000 per year" beside the licence fee -
@@ -2604,7 +2610,24 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             Decimal rate = stubCommit
                 ? creditRate(fee, 1, credits, 1, false)
                 : creditRate(fee, rateFeeFactor, credits, creditFac, bothTerm);
-            if (rate != null && rate > MAX_DERIVED_CREDIT_RATE) {
+            // Montgomery Street: "Platform Fee: USD $200,475.00 per year for the number of
+            // Authorized Users and Credits set forth above" - 27 users at $7,425 each. One
+            // fee buys the seats and the credits that come with them, so fee / credits
+            // ($0.0286, above the paper's $0.02 overage) is a price nobody agreed. A rate
+            // is worked out only where the paper prices credits on their own: a credit
+            // commitment, or a fee on a paper with no seats (Lazard FA's credit top-up).
+            // The seats the fee buys: those added when it prices only the change, else
+            // the seats on the paper - whichever of the two the paper gives. A top-up that
+            // adds no seats (Seats_Added 0) still prices its credits on their own.
+            Decimal seatsPriced = feeIsChange
+                ? (row.Seats_Added__c != null ? row.Seats_Added__c : row.Seat_Licenses__c)
+                : (row.Seat_Licenses__c != null ? row.Seat_Licenses__c : row.Seats_Added__c);
+            Boolean withSeats = !usesCommitFee && seatsPriced != null && seatsPriced != 0;
+            if (rate != null && withSeats) {
+                d.mark('Credit_Rate', CREDITS_WITH_SEATS + ': one fee of ' + fee + ' buys ' + seatsPriced
+                    + ' seats and ' + credits + ' credits, and the paper prices no credits on their own ('
+                    + rate + ' a credit if divided).');
+            } else if (rate != null && rate > MAX_DERIVED_CREDIT_RATE) {
                 // William Blair: a $500k licence over a 250,000-credit allowance is $2 a
                 // credit - the fee buys seats, not the credits. Not a rate.
                 d.mark('Credit_Rate', 'Not derived: fee ' + fee + ' / ' + credits + ' credits = ' + rate

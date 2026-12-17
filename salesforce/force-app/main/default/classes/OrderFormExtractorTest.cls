@@ -4013,6 +4013,188 @@ private class OrderFormExtractorTest {
         System.assert(row.Derived_Fields__c.contains('Credit_Rate'), row.Derived_Fields__c);
     }
 
+    // ---- No credit rate where one fee buys the seats and their credits (17 Dec 2026) ----
+
+    // Montgomery Street: "Platform Fee: USD $200,475.00 per year for the number of
+    // Authorized Users and Credits set forth above" - 27 users, 7,000,000 credits a
+    // year, overage $0.02.
+    private static Map<String, Object> seatsWithCreditsPaper() {
+        return new Map<String, Object>{
+            'Type' => 'New Business', 'Value_Basis' => 'Annual', 'License_Fees' => 200475,
+            'Recurring_Fees_Stated' => 200475, 'Seat_Licenses' => 27,
+            'Credits_Purchased' => 7000000, 'Credits_Period' => 'year', 'Overage_Rate' => 0.02 };
+    }
+
+    @isTest
+    static void creditRate_blankWhereOneFeeBuysSeatsAndCredits() {
+        Opportunity opp = insertOpp('Seats With Credits', 'Closed Won');
+        Order_Form_Extraction__c row = OrderFormExtractionJob.buildFromResponseBody(opp.Id, new List<Id>(),
+            makeAnthropicResponse(seatsWithCreditsPaper()));
+        System.assertEquals(200475, row.Annual_Recurring_Revenue__c);
+        System.assertEquals(7000000, row.Credits_Per_Year__c);
+        System.assertEquals(0.02, row.Overage_Rate__c);
+        System.assertEquals(null, row.Credit_Rate__c, '200,475 / 7,000,000 = 0.0286 is a price nobody agreed');
+        System.assert(row.Extract_Evidence__c.contains(OrderFormExtractionJob.CREDITS_WITH_SEATS), row.Extract_Evidence__c);
+        System.assert(row.Derived_Fields__c.contains('Credit_Rate'), row.Derived_Fields__c);
+
+        // An upsell: one more user at $7,435 with the credits that come with the seat.
+        Opportunity up = new Opportunity(Name = 'Seats With Credits Upsell', StageName = 'Closed Won',
+            CloseDate = Date.today(), Type = 'Upsell');
+        insertOppSafely(up);
+        Order_Form_Extraction__c added = OrderFormExtractionJob.buildFromResponseBody(up.Id, new List<Id>(),
+            makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'Upsell', 'Value_Basis' => 'Annual', 'Incremental_Recurring_Fees' => 7435,
+                'Seats_Added' => 1, 'Credits_Purchased' => 240000, 'Credits_Period' => 'year' }));
+        System.assertEquals(1, added.Seats_Added__c);
+        System.assertEquals(null, added.Credit_Rate__c, 'the fee buys the seat and its credits');
+        System.assert(added.Extract_Evidence__c.contains(OrderFormExtractionJob.CREDITS_WITH_SEATS),
+            added.Extract_Evidence__c);
+
+        // A credit top-up that adds no seats still prices its credits on their own.
+        Order_Form_Extraction__c topUp = OrderFormExtractionJob.buildFromResponseBody(up.Id, new List<Id>(),
+            makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'Upsell', 'Value_Basis' => 'Annual', 'Incremental_Recurring_Fees' => 64357,
+                'Seats_Added' => 0, 'Credits_Purchased' => 3217850, 'Credits_Period' => 'year' }));
+        System.assertEquals(0.02, topUp.Credit_Rate__c, '64,357 / 3,217,850');
+    }
+
+    // An extraction as it was saved before the rule: the rate worked out as fee / credits.
+    private static Order_Form_Extraction__c savedBundledRow(Id oppId, Id contractId) {
+        return new Order_Form_Extraction__c(Opportunity__c = oppId, Is_Current__c = true,
+            Extraction_Status__c = 'Success', Extracted_At__c = System.now(), Type__c = 'New Business',
+            Seat_Licenses__c = 27, Credits_Purchased__c = 7000000, Credits_Period__c = 'year',
+            Credits_Per_Year__c = 7000000, Contract_Length_Months__c = 12, Overage_Rate__c = 0.02,
+            Credit_Rate__c = 0.028639, Derived_Fields__c = 'Credit_Rate', Applied_Contract__c = contractId,
+            Extract_Evidence__c = '{"Credit_Rate":{"derived":"Derived: committed fee 200475.00 (Annual) / 7000000 '
+                + 'credits (year) = 0.028639 per credit.","clause":"Computed by extractor"}}',
+            Raw_Response__c = makeAnthropicResponse(seatsWithCreditsPaper()));
+    }
+
+    private static Contract rateContract(String accountName, Decimal rate) {
+        Account a = new Account(Name = accountName);
+        insert a;
+        Contract c = new Contract(AccountId = a.Id, Status = 'Draft', StartDate = Date.today(), ContractTerm = 12,
+            Credit_Rate__c = rate);
+        insert c;
+        return c;
+    }
+
+    private static String creditRateReport(String mode) {
+        ContentVersion cv = [SELECT Title, VersionData FROM ContentVersion
+                             WHERE Title LIKE 'Credit rate clean-up report%' LIMIT 1];
+        System.assert(cv.Title.contains(mode), cv.Title);
+        return cv.VersionData.toString();
+    }
+
+    @isTest
+    static void creditRateCleanUp_dryRunWritesNothing() {
+        Contract c = rateContract('Bundled Dry Run Co', 0.028639);
+        Opportunity opp = new Opportunity(Name = 'Bundled Land', StageName = 'Closed Won', CloseDate = Date.today(),
+            Type = 'New Business');
+        insertOppSafely(opp);
+        Order_Form_Extraction__c row = savedBundledRow(opp.Id, c.Id);
+        insert row;
+        Test.startTest();
+        Database.executeBatch(new OrderFormCreditRateBackfillBatch(false), 10);
+        Test.stopTest();
+
+        System.assertEquals(0.028639, [SELECT Credit_Rate__c FROM Order_Form_Extraction__c WHERE Id = :row.Id].Credit_Rate__c,
+            'a dry run writes nothing');
+        System.assertEquals(0.028639, [SELECT Credit_Rate__c FROM Contract WHERE Id = :c.Id].Credit_Rate__c,
+            'a dry run writes nothing');
+        String report = creditRateReport('(dry run)');
+        System.assert(report.contains('Credit_Rate,0.028639'), report);
+        System.assert(report.contains('Credit_Rate (contract),0.028639'), report);
+        System.assert(report.contains('1 would be cleared'), report);
+        System.assert(report.contains('1 would change (1 to blank'), report);
+    }
+
+    @isTest
+    static void creditRateCleanUp_clearsTheRowAndReblendsItsContract() {
+        // The contract's rate is the blend of its two papers: 7,000,000 credits at the
+        // worked-out 0.028639 and a 1,000,000-credit commitment priced at 0.02.
+        Contract c = rateContract('Bundled Blend Co', 0.027559);
+        Opportunity land = new Opportunity(Name = 'Blend Land', StageName = 'Closed Won',
+            CloseDate = Date.today().addDays(-30), Type = 'New Business');
+        Opportunity up = new Opportunity(Name = 'Blend Credits', StageName = 'Closed Won', CloseDate = Date.today(),
+            Type = 'Upsell');
+        insertOppsSafely(new List<Opportunity>{ land, up });
+        Order_Form_Extraction__c row = savedBundledRow(land.Id, c.Id);
+        Order_Form_Extraction__c committed = new Order_Form_Extraction__c(Opportunity__c = up.Id, Is_Current__c = true,
+            Extraction_Status__c = 'Success', Extracted_At__c = System.now(), Type__c = 'Upsell',
+            Credits_Added__c = 1000000, Credits_Period__c = 'year', Contract_Length_Months__c = 12,
+            Credit_Commit_Fee__c = 20000, Credit_Rate__c = 0.02, Derived_Fields__c = 'Credit_Rate',
+            Applied_Contract__c = c.Id);
+        insert new List<Order_Form_Extraction__c>{ row, committed };
+        Test.startTest();
+        Database.executeBatch(new OrderFormCreditRateBackfillBatch(true), 10);
+        Test.stopTest();
+
+        Order_Form_Extraction__c after = [SELECT Credit_Rate__c, Extract_Evidence__c, Derived_Fields__c
+                                          FROM Order_Form_Extraction__c WHERE Id = :row.Id];
+        System.assertEquals(null, after.Credit_Rate__c);
+        System.assert(after.Extract_Evidence__c.contains(OrderFormExtractionJob.CREDITS_WITH_SEATS), after.Extract_Evidence__c);
+        System.assert(!after.Extract_Evidence__c.contains('Derived: committed fee'), after.Extract_Evidence__c);
+        System.assert(after.Derived_Fields__c.contains('Credit_Rate'), after.Derived_Fields__c);
+        System.assertEquals(0.02, [SELECT Credit_Rate__c FROM Order_Form_Extraction__c WHERE Id = :committed.Id].Credit_Rate__c,
+            'a credit commitment prices its credits: not a candidate');
+        Contract cAfter = [SELECT Credit_Rate__c, Reconciliation_Notes__c FROM Contract WHERE Id = :c.Id];
+        System.assertEquals(0.02, cAfter.Credit_Rate__c, 'the paper that still prices credits');
+        System.assert(cAfter.Reconciliation_Notes__c.contains('Credit rate (recomputed'), cAfter.Reconciliation_Notes__c);
+        String report = creditRateReport('(written)');
+        System.assert(report.contains('1 cleared'), report);
+        System.assert(report.contains('1 changed (0 to blank, 1 to the blend'), report);
+    }
+
+    @isTest
+    static void creditRateCleanUp_keepsWhatAPersonSetAndWhatIsPricedOnItsOwn() {
+        // A contract rate that is not the roll-up of its papers: left for a hand check.
+        Contract handSet = rateContract('Bundled Hand Set Co', 0.02);
+        Opportunity bundled = new Opportunity(Name = 'Hand Set Land', StageName = 'Closed Won', CloseDate = Date.today());
+        Opportunity corrected = new Opportunity(Name = 'Corrected Land', StageName = 'Closed Won', CloseDate = Date.today());
+        Opportunity creditsOnly = new Opportunity(Name = 'Credits Only', StageName = 'Closed Won', CloseDate = Date.today());
+        insertOppsSafely(new List<Opportunity>{ bundled, corrected, creditsOnly });
+        Order_Form_Extraction__c row = savedBundledRow(bundled.Id, handSet.Id);
+        // A person accepted a review finding that set the rate.
+        Order_Form_Extraction__c person = savedBundledRow(corrected.Id, null);
+        person.Human_Overrides__c = '{"Credit_Rate__c":{"value":"0.02","was":"0.028639"}}';
+        // $10,000 a year for 200,000 credits and no seats: the fee prices the credits.
+        Order_Form_Extraction__c priced = new Order_Form_Extraction__c(Opportunity__c = creditsOnly.Id,
+            Is_Current__c = true, Extraction_Status__c = 'Success', Extracted_At__c = System.now(),
+            Credit_Rate__c = 0.05, Derived_Fields__c = 'Credit_Rate',
+            Raw_Response__c = makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'New Business', 'Value_Basis' => 'Annual', 'Recurring_Fees_Stated' => 10000,
+                'Credits_Purchased' => 200000, 'Credits_Period' => 'year', 'Overage_Rate' => 0.04 }));
+        insert new List<Order_Form_Extraction__c>{ row, person, priced };
+        Test.startTest();
+        Database.executeBatch(new OrderFormCreditRateBackfillBatch(true), 10);
+        Test.stopTest();
+
+        Set<Id> rowIds = new Set<Id>{ row.Id, person.Id, priced.Id };
+        Map<Id, Order_Form_Extraction__c> after = new Map<Id, Order_Form_Extraction__c>([
+            SELECT Credit_Rate__c FROM Order_Form_Extraction__c WHERE Id IN :rowIds]);
+        System.assertEquals(null, after.get(row.Id).Credit_Rate__c);
+        System.assertEquals(0.02, after.get(person.Id).Credit_Rate__c, 'an accepted correction is never undone');
+        System.assertEquals(0.05, after.get(priced.Id).Credit_Rate__c, 'no seats are priced with these credits');
+        System.assertEquals(0.02, [SELECT Credit_Rate__c FROM Contract WHERE Id = :handSet.Id].Credit_Rate__c,
+            'not the rate its papers roll up to: kept');
+        String report = creditRateReport('(written)');
+        System.assert(report.contains('a person set this rate'), report);
+        System.assert(report.contains('still work out'), report);
+        System.assert(report.contains('may be set by hand'), report);
+        System.assert(report.contains('1 cleared'), report);
+        System.assert(report.contains('1 kept for a hand check'), report);
+
+        // The pieces: a rate the paper states carries no computed tag or note.
+        System.assert(!OrderFormCreditRateBackfillBatch.computed(new Order_Form_Extraction__c(
+            Derived_Fields__c = 'Contract_End_Date;Credit_Rate(rounded)',
+            Extract_Evidence__c = '{"Credit_Rate":{"quote":"$0.03 per Credit"}}')));
+        System.assert(OrderFormCreditRateBackfillBatch.computed(new Order_Form_Extraction__c(
+            Extract_Evidence__c = '{"Credit_Rate":{"derived":"Derived: committed fee 1 / 2 credits."}}')));
+        System.assert(!OrderFormCreditRateBackfillBatch.setByPerson('{"Seat_Licenses__c":{"value":"3"}}'));
+        System.assertEquals(null, OrderFormCreditRateBackfillBatch.noteFor('not json'));
+    }
+
     // ---- Misreads found in the 2026-10-08 rerun ----
 
     @isTest
