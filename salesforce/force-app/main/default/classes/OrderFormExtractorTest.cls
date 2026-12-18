@@ -897,6 +897,8 @@ private class OrderFormExtractorTest {
     static void extractionJob_incrementIncludesACreditCommitmentItLeftOut() {
         // Oppenheimer re-read as an Upsell: the order form prices only its own 230 seats
         // and credits, so its fees are the increment - which must include the commitment.
+        // On a mid-term upsell the commitment "for the Initial Subscription Period" is a
+        // credit purchase aside from the seats: it counts as it stands, not x 12/9.5.
         Opportunity opp = new Opportunity(Name = 'Upsell order form with a term credit commitment',
             StageName = 'Closed Won', CloseDate = Date.today(), Type = 'Upsell');
         insertOppSafely(opp);
@@ -936,10 +938,11 @@ private class OrderFormExtractorTest {
             FROM Order_Form_Extraction__c WHERE Opportunity__c = :opp.Id LIMIT 1
         ];
         System.assertEquals('Upsell', row.Type__c);
-        System.assertNotEquals(null, row.Credit_Commit_Fee__c);
-        System.assertEquals(345000 + row.Credit_Commit_Fee__c, row.Incremental_ARR__c,
-            'the increment = the platform fee + the annualised credit commitment');
+        System.assertEquals(628450, row.Credit_Commit_Fee__c, 'as it stands - not 628,450 x 12/9.5 = 793,831.58');
+        System.assertEquals(973450, row.Incremental_ARR__c,
+            'the increment = the platform fee 345,000 + the credit commitment 628,450');
         System.assert(row.Extract_Evidence__c.contains('which the stated fees left out'), row.Extract_Evidence__c);
+        System.assert(row.Extract_Evidence__c.contains('counts as it stands'), row.Extract_Evidence__c);
     }
 
     @isTest
@@ -1359,9 +1362,10 @@ private class OrderFormExtractorTest {
 
         System.assertEquals('Upsell', row.Type__c, 'the opportunity\'s Type');
         System.assertEquals('New Business', row.Model_Type__c, 'the paper\'s own reading');
-        System.assertNotEquals(null, row.Credit_Commit_Fee__c);
-        System.assertEquals(345000 + row.Credit_Commit_Fee__c, row.Annual_Recurring_Revenue__c,
-            'the platform fee + the annualised credit commitment');
+        System.assertEquals(628450, row.Credit_Commit_Fee__c,
+            'a credit purchase on a mid-term upsell counts as it stands - not 628,450 x 12/9.5');
+        System.assertEquals(973450, row.Annual_Recurring_Revenue__c,
+            'the platform fee 345,000 + the credit commitment 628,450: what the deal is booked at');
         System.assertEquals(row.Annual_Recurring_Revenue__c, row.Incremental_ARR__c,
             'an order form of its own: all of it is the increase, not ARR - the new contract\'s 1,063,307');
         System.assertEquals(null, row.Base_ARR__c);
@@ -1371,10 +1375,6 @@ private class OrderFormExtractorTest {
         System.assertEquals(false, row.Lines_Mismatch__c);
         System.assert(row.Extract_Evidence__c.contains(OrderFormExtractionJob.OWN_ORDER_FORM), row.Extract_Evidence__c);
         System.assert(row.Extract_Evidence__c.contains('which the stated fees left out'), row.Extract_Evidence__c);
-        if (row.Contract_Length_Months__c == 9.5) {
-            System.assertEquals(1138831.58, row.Annual_Recurring_Revenue__c);
-            System.assertEquals(1138831.58, row.Incremental_ARR__c);
-        }
     }
 
     @isTest
@@ -4559,6 +4559,83 @@ private class OrderFormExtractorTest {
         String report = [SELECT VersionData FROM ContentVersion WHERE Title LIKE 'ARR re-derivation report%' LIMIT 1]
             .VersionData.toString();
         System.assert(report.contains('Credit_Commit_Fee,18666.67,14000'), report);
+    }
+
+    // Seats added mid-term are prorated; a credit purchase aside from them counts as it stands
+    // and is charged in full (Raheel, 18 Dec 2026). Cinven: nine users at $25,500 a year -
+    // $21,250 for the ten months left, which the paper gives as its total - and a $20,000
+    // Additional Credit Commitment for 1,000,000 credits.
+    private static Map<String, Object> seatsAndCreditPurchasePaper() {
+        return new Map<String, Object>{
+            'Type' => 'Upsell', 'Value_Basis' => 'Annual',
+            'Contract_Start_Date' => '2026-09-01', 'Contract_End_Date' => '2027-06-30',
+            'Seats_Added' => 9, 'License_Fees' => 25500, 'Incremental_Recurring_Fees' => 25500,
+            'Total_Contract_Value' => 21250, 'Credits_Added' => 1000000, 'Credits_Period' => 'contract',
+            'Line_Items' => new List<Object>{
+                line('Rogo Seats', 'Platform Fee', 9, null, 21250, 'Term'),
+                line('Paid Credits', 'Additional Credit Commitment', 1000000, null, 20000, 'Term') } };
+    }
+
+    @isTest
+    static void supplement_creditPurchaseAsideFromSeatsCountsAsItStands() {
+        Opportunity up = coTermedSupplement(2250000, Date.newInstance(2026, 9, 1));
+        Order_Form_Extraction__c row = OrderFormExtractionJob.buildFromResponseBody(up.Id, new List<Id>(),
+            makeAnthropicResponse(seatsAndCreditPurchasePaper()));
+        System.assertEquals(10, row.Contract_Length_Months__c);
+        System.assertEquals(20000, row.Credit_Commit_Fee__c, 'Not 20,000 x 12/10 = 24,000');
+        System.assertEquals(45500, row.Incremental_ARR__c, 'Seats 25,500 a year + the credit purchase 20,000');
+        System.assertEquals(0.02, row.Credit_Rate__c, '20,000 / 1,000,000');
+        System.assertEquals(45500, row.Lines_Recurring_Annual__c, 'The seat line is a yearly fee again: 21,250 x 12/10');
+        System.assertEquals(false, row.Lines_Mismatch__c);
+        System.assertEquals(41250, row.Total_Contract_Value__c, 'Seats prorated 21,250 + the credit purchase in full');
+        System.assert(row.Extract_Evidence__c.contains(OrderFormExtractionJob.CREDITS_ON_TOP), row.Extract_Evidence__c);
+
+        // Credits that come with the seats, written per year and prorated with them (Aker: two
+        // users at $11,000 and a $7,000 credit commitment a year, $15,000 for the ten months
+        // left): everything stays a yearly figure and the paper's total is left as it is.
+        Order_Form_Extraction__c bundled = OrderFormExtractionJob.buildFromResponseBody(up.Id, new List<Id>(),
+            makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'Upsell', 'Value_Basis' => 'Annual',
+                'Contract_Start_Date' => '2026-09-01', 'Contract_End_Date' => '2027-06-30',
+                'Seats_Added' => 2, 'License_Fees' => 11000, 'Incremental_Recurring_Fees' => 18000,
+                'Credit_Commit_Fee' => 7000, 'Total_Contract_Value' => 15000,
+                'Credits_Added' => 350000, 'Credits_Period' => 'year',
+                'Line_Items' => new List<Object>{
+                    line('Rogo Seats', 'Platform Fee', 2, null, 11000, 'Annual'),
+                    line('Paid Credits', 'Credit Commitment', 350000, null, 7000, 'Annual') } }));
+        System.assertEquals(7000, bundled.Credit_Commit_Fee__c);
+        System.assertEquals(18000, bundled.Incremental_ARR__c);
+        System.assertEquals(15000, bundled.Total_Contract_Value__c, 'The paper prorates all of it: (11,000 + 7,000) x 10/12');
+        System.assert(!bundled.Extract_Evidence__c.contains(OrderFormExtractionJob.CREDITS_ON_TOP), bundled.Extract_Evidence__c);
+    }
+
+    // A row saved with its credit purchase annualised and its total short of it is put right
+    // from its stored reply.
+    @isTest
+    static void arrRederive_creditPurchaseBesideSeatsIsCountedAsItStands() {
+        Account a = new Account(Name = 'Seats And Credits Co');
+        insert a;
+        Opportunity up = pairOpp(a.Id, 'Upsell', 5, 45500);
+        Order_Form_Extraction__c saved = new Order_Form_Extraction__c(Opportunity__c = up.Id, Is_Current__c = true,
+            Extraction_Status__c = 'Success', Extracted_At__c = System.now(), Type__c = 'Upsell',
+            Contract_Length_Months__c = 10, Total_Contract_Value__c = 21250, License_Fees__c = 25500,
+            Seats_Added__c = 9, Seat_Licenses__c = 9, Incremental_ARR__c = 49500, Credit_Commit_Fee__c = 24000,
+            Credit_Rate__c = 0.024, Credits_Added__c = 1000000, Credits_Purchased__c = 1000000,
+            Extract_Evidence__c = '{}', Raw_Response__c = makeAnthropicResponse(seatsAndCreditPurchasePaper()));
+        insert saved;
+
+        Test.startTest();
+        Database.executeBatch(new OrderFormArrRederiveBatch(true), 10);
+        Test.stopTest();
+
+        Order_Form_Extraction__c after = [SELECT Incremental_ARR__c, Credit_Commit_Fee__c, Credit_Rate__c,
+                                                 Total_Contract_Value__c, License_Fees__c
+                                          FROM Order_Form_Extraction__c WHERE Id = :saved.Id];
+        System.assertEquals(45500, after.Incremental_ARR__c);
+        System.assertEquals(20000, after.Credit_Commit_Fee__c);
+        System.assertEquals(0.02, after.Credit_Rate__c);
+        System.assertEquals(41250, after.Total_Contract_Value__c);
+        System.assertEquals(25500, after.License_Fees__c, 'The seats are untouched');
     }
 
     @isTest

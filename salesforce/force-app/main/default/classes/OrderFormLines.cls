@@ -103,7 +103,7 @@ public with sharing class OrderFormLines {
         annualise(l, termMonths, false);
     }
 
-    private static void annualise(Line l, Decimal termMonths, Boolean topUp) {
+    private static void annualise(Line l, Decimal termMonths, Boolean midTermUpsell) {
         l.recurring = RECURRING_PRODUCTS.contains(l.product) && l.basis != 'One-time';
         if (UNPRICED.contains(l.product) || !l.recurring) return;
         Decimal value = l.amount;
@@ -118,8 +118,9 @@ public with sharing class OrderFormLines {
         Decimal own = l.basis == 'Term' ? ownMonths(l) : null;
         Decimal months = own != null ? own : termMonths;
         Decimal annual;
-        // A mid-term credit upsell's commitment counts as it stands (isCreditTopUp).
-        Boolean asItStands = topUp == true && l.product == 'Paid Credits' && l.basis == 'Term';
+        // On a mid-term upsell a credit commitment written for the term counts as it stands
+        // (isMidTermUpsell); seats on the same paper are still spread over a year.
+        Boolean asItStands = midTermUpsell == true && l.product == 'Paid Credits' && l.basis == 'Term';
         if (l.basis == 'Annual' || asItStands) annual = value;
         else if (l.basis == 'Monthly') annual = value * 12;
         else if (l.basis == 'Quarterly') annual = value * 4;
@@ -127,8 +128,8 @@ public with sharing class OrderFormLines {
         if (annual == null) return;
         l.annualAmount = annual.setScale(2, RoundingMode.HALF_UP);
         if (asItStands) {
-            l.note = (how != null ? how : String.valueOf(value)) + ' for the term, counted as it stands: a mid-term '
-                + 'credit upsell\'s commitment is its ARR';
+            l.note = (how != null ? how : String.valueOf(value)) + ' for the term, counted as it stands: a credit '
+                + 'purchase on a mid-term upsell is its ARR, not annualised or prorated';
         } else if (how != null || l.basis != 'Annual') {
             l.note = (how != null ? how : String.valueOf(value)) + ' ' + l.basis.toLowerCase()
                 + (l.basis == 'Monthly' ? ' x 12' : l.basis == 'Quarterly' ? ' x 4'
@@ -154,30 +155,53 @@ public with sharing class OrderFormLines {
     }
 
     /**
-     * A mid-term credit upsell: an Upsell on a term under a year whose only priced
-     * lines are paid credits. The commitment is bought as a block for the months
-     * left, so the figure on the paper is both its ARR and its total - not grossed
-     * up to a year and not prorated down ("TCV = ARR for mid-term credit upsells",
-     * Deal Desk, 18 Dec 2026). ATLAS SP: "$80,000" for 4,000,000 credits over the
-     * nine months left was annualised to $106,666.67; the deal is booked at $80,000.
+     * A mid-term upsell: an Upsell on a term under a year. Seats added part-way through
+     * are prorated - a seat fee given for the months left is a yearly fee spread over them.
+     * A credit purchase aside from the seats is not: a commitment written for the term is a
+     * block of credits bought for the months left, so the figure on the paper is its ARR
+     * and its total as it stands (Deal Desk and Raheel, 18 Dec 2026). Oppenheimer: "Credit
+     * Commitment: USD $628,450 for the Initial Subscription Period" beside a $345,000-a-year
+     * platform fee is $973,450 of ARR - not $345,000 + $628,450 x 12/9.5 = $1,138,831.58.
+     */
+    public static Boolean isMidTermUpsell(String dealType, Decimal termMonths) {
+        return dealType == 'Upsell' && termMonths != null && termMonths > 0 && termMonths < 12;
+    }
+
+    private static Boolean isPriced(Line l) {
+        return (l.amount != null && l.amount != 0) || (l.unitPrice != null && l.unitPrice != 0);
+    }
+
+    /** Does a mid-term upsell price a credit commitment for the term - one counted as it stands? */
+    public static Boolean hasCreditBlock(List<Line> lines, String dealType, Decimal termMonths) {
+        if (lines == null || !isMidTermUpsell(dealType, termMonths)) return false;
+        for (Line l : lines) {
+            if (l.product == 'Paid Credits' && l.basis == 'Term' && isPriced(l)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * A mid-term credit upsell: a mid-term upsell whose only priced lines are paid credits.
+     * Nothing on it is prorated, so its commitment is also the deal's total ("TCV = ARR for
+     * mid-term credit upsells", Deal Desk, 18 Dec 2026). ATLAS SP: "$80,000" for 4,000,000
+     * credits over the nine months left was annualised to $106,666.67; the deal is booked
+     * at $80,000.
      */
     public static Boolean isCreditTopUp(List<Line> lines, String dealType, Decimal termMonths) {
-        if (dealType != 'Upsell' || lines == null || termMonths == null || termMonths <= 0 || termMonths >= 12) return false;
+        if (lines == null || !isMidTermUpsell(dealType, termMonths)) return false;
         Boolean pricesCredits = false;
         for (Line l : lines) {
-            Boolean priced = (l.amount != null && l.amount != 0) || (l.unitPrice != null && l.unitPrice != 0);
-            if (!priced) continue;
+            if (!isPriced(l)) continue;
             if (l.product != 'Paid Credits') return false;
             pricesCredits = true;
         }
         return pricesCredits;
     }
 
-    /** On a mid-term credit upsell, counts each commitment as it stands. Returns whether it is one. */
-    public static Boolean countTopUpAsStated(List<Line> lines, String dealType, Decimal termMonths) {
-        if (!isCreditTopUp(lines, dealType, termMonths)) return false;
+    /** On a mid-term upsell, counts each credit commitment written for the term as it stands. */
+    public static void countCreditBlocksAsStated(List<Line> lines, String dealType, Decimal termMonths) {
+        if (lines == null || !isMidTermUpsell(dealType, termMonths)) return;
         for (Line l : lines) annualise(l, termMonths, true);
-        return true;
     }
 
     /** The annual amount of the recurring lines of these products (null when there are none). */
@@ -391,8 +415,8 @@ public with sharing class OrderFormLines {
                 }
             }
         }
-        Boolean topUp = isCreditTopUp(lines, row.Type__c, termMonths);
-        for (Line l : lines) annualise(l, termMonths, topUp);
+        Boolean midTerm = isMidTermUpsell(row.Type__c, termMonths);
+        for (Line l : lines) annualise(l, termMonths, midTerm);
         return notes;
     }
 

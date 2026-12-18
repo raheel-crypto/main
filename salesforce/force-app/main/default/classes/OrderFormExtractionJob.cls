@@ -1317,6 +1317,9 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
     public static final String OWN_ORDER_FORM = 'An order form of its own on an Upsell opportunity';
     // How the notes name a mid-term credit upsell (OrderFormLines.isCreditTopUp).
     public static final String CREDIT_TOP_UP = 'A mid-term credit upsell';
+    // The start of the note where a mid-term upsell's stated total was the prorated fees
+    // alone and the credit purchase was added to it. OrderFormArrRederiveBatch reads it.
+    public static final String CREDITS_ON_TOP = 'Stated total covers the prorated fees only';
     // The start of the note where a restating paper's seat count is the contract's
     // total against a prior paper's. OrderFormArrRederiveBatch rewrites seats only
     // where it applies.
@@ -1377,9 +1380,9 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         if (hasOrderForm != false && !extracted.containsKey('Line_Items') && String.isNotBlank(savedLines)) {
             lines = OrderFormLines.fromJson(savedLines);
         }
-        // A mid-term credit upsell's commitment counts as it stands (OrderFormLines.isCreditTopUp),
-        // before the economics read the lines.
-        OrderFormLines.countTopUpAsStated(lines, row.Type__c, row.Contract_Length_Months__c);
+        // On a mid-term upsell a credit commitment written for the term counts as it stands
+        // (OrderFormLines.isMidTermUpsell), before the economics read the lines.
+        OrderFormLines.countCreditBlocksAsStated(lines, row.Type__c, row.Contract_Length_Months__c);
         // With no order form the economics step must not see the model's fee /
         // credit keys either - only the (cleared) row.
         computeEconomics(row, hasOrderForm == false ? new Map<String, Object>() : extracted, parentOpp, d, lines);
@@ -2234,8 +2237,10 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         // recurring total was the platform fee alone and ARR left out the commitment. The
         // paper's recurring figure - its total, or on an upsell the increment it prices - is
         // checked for the commitment (withCommitCounted) and, when it was left out, the
-        // annualised commitment is added. A figure that may already include it is left as
-        // stated; checkStatedSplit and the review flag one that does not add up.
+        // commitment is added - annualised, except on a mid-term upsell, where a commitment
+        // written for the term counts as it stands (OrderFormLines.isMidTermUpsell). A figure
+        // that may already include it is left as stated; checkStatedSplit and the review flag
+        // one that does not add up.
         String commitNote = null;
         String commitDoubt = null;
         Boolean commitInIncrement = false;
@@ -2295,7 +2300,9 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                     + ' = ' + feesWithCommit + ' per year (credit commitments are always ARR)'
                     + (lineTotal == null ? '.' : '; the order form\'s lines add up to ' + lineTotal + '.')
                     + (topUp ? ' ' + CREDIT_TOP_UP + ': the commitment counts as it stands, not prorated or grossed up '
-                        + 'for the ' + months + ' months left.' : '');
+                        + 'for the ' + months + ' months left.'
+                        : OrderFormLines.hasCreditBlock(lines, row.Type__c, months) ? ' The commitment is written for '
+                            + 'the term: a credit purchase on a mid-term upsell counts as it stands, not annualised.' : '');
                 d.commitAddedToArr = true;
             }
         }
@@ -2578,6 +2585,23 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             d.mark('Total_Contract_Value', CREDIT_TOP_UP + ': no total is written on the paper; the credit commitment '
                 + row.Credit_Commit_Fee__c + ' is paid in full, not prorated for the ' + months + ' months left, so it is '
                 + 'the total (TCV = ARR).');
+        }
+        // Seats added mid-term are prorated; a credit purchase aside from them is charged in
+        // full (Raheel, 18 Dec 2026). Cinven: "USD $21,867.12" is the nine users' $25,500 a
+        // year over the 313 days left; the $20,000 Additional Credit Commitment is charged on
+        // top, and the deal is booked at $41,867. Where the stated total is the prorated fees
+        // alone, the commitment the ARR counts is added to it.
+        Decimal proratedFees = nz(annualiseFee(row.License_Fees__c, basis, months)) + nz(hostingAnnual) + nz(otherAnnual);
+        if (!topUp && OrderFormLines.isMidTermUpsell(row.Type__c, months) && commitDoubt == null && proratedFees > 0
+                && row.Total_Contract_Value__c != null && row.Total_Contract_Value__c > 0
+                && row.Credit_Commit_Fee__c != null && row.Credit_Commit_Fee__c > row.Total_Contract_Value__c * 0.03
+                && near(row.Total_Contract_Value__c, (proratedFees * months).divide(12, 2, RoundingMode.HALF_UP), 0.01)) {
+            Decimal statedValue = row.Total_Contract_Value__c;
+            row.Total_Contract_Value__c = statedValue + row.Credit_Commit_Fee__c;
+            d.mark('Total_Contract_Value', CREDITS_ON_TOP + ': the paper\'s ' + statedValue + ' is the recurring fees '
+                + proratedFees + ' a year prorated over the ' + months + ' months left. The credit commitment '
+                + row.Credit_Commit_Fee__c + ' is a purchase aside from the seats, charged in full, so the total is '
+                + row.Total_Contract_Value__c + '.');
         }
         if (row.Credit_Commit_Fee__c == null && statedTotal != null && row.License_Fees__c != null
                 && (basis == null || basis == 'Annual')

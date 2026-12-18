@@ -18,8 +18,9 @@
  * Compared: ARR, Incremental ARR, Resulting ARR, Base ARR; the Type (when the
  * opportunity's has changed since); a hosting fee the stated fees include; the
  * seats of a paper that restates its contract against a prior paper's, or is an
- * order form of its own; a mid-term credit upsell's increase, commitment, total and
- * credit rate; and the lines check. Candidates: current, readable
+ * order form of its own; on a mid-term upsell, a credit purchase counted as it stands
+ * (its increase, commitment, total and credit rate) and a total the purchase is added
+ * to; and the lines check. Candidates: current, readable
  * extractions with a term over 12 months, a credit commitment, or an Upsell on an
  * order form of its own.
  *
@@ -36,7 +37,7 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
         'Annual_Recurring_Revenue__c', 'Incremental_ARR__c', 'Resulting_ARR__c', 'Base_ARR__c'
     };
     private static final List<String> SEAT_FIELDS = new List<String>{ 'Seats_Added__c', 'Resulting_Seats__c' };
-    // What a mid-term credit upsell's commitment sets (OrderFormLines.isCreditTopUp).
+    // What a credit purchase on a mid-term upsell sets (OrderFormLines.isMidTermUpsell).
     private static final List<String> TOP_UP_FIELDS = new List<String>{
         'Incremental_ARR__c', 'Credit_Commit_Fee__c', 'Total_Contract_Value__c', 'Credit_Rate__c'
     };
@@ -168,15 +169,25 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
                 evidenceKeys.add('Credit_Commit_Fee');   // the split check ran with the hosting fee
                 report(r, 'Platform_Connection_Fee', '', String.valueOf(fresh.Platform_Connection_Fee__c));
             }
-            // A mid-term credit upsell: its commitment as it stands is the increase, the fee and
-            // the total ("TCV = ARR"). None of them depends on a prior position, so they are
-            // written whatever was decided above - never to blank, and not over the split's increase.
-            if (OrderFormLines.isCreditTopUp(OrderFormLines.fromJson(fresh.Line_Items__c), fresh.Type__c,
-                    fresh.Contract_Length_Months__c)) {
+            // A mid-term upsell's credit purchase counts as it stands: the fee, the rate and - on
+            // a credit-only paper - the increase and the total ("TCV = ARR"). Beside seats, a
+            // total stated for the prorated fees alone has the purchase added. Written never
+            // to blank, and not over the split's increase. A credit-only paper's figures rest
+            // on no prior position; beside seats they follow the ARR rules above, so a deal
+            // listed there for a re-extract is left alone here too.
+            List<OrderFormLines.Line> freshLines = OrderFormLines.fromJson(fresh.Line_Items__c);
+            Boolean topUp = OrderFormLines.isCreditTopUp(freshLines, fresh.Type__c, fresh.Contract_Length_Months__c);
+            Boolean creditBlock = topUp
+                || OrderFormLines.hasCreditBlock(freshLines, fresh.Type__c, fresh.Contract_Length_Months__c);
+            Boolean totalAdded = freshEvidence.contains(OrderFormExtractionJob.CREDITS_ON_TOP);
+            Boolean priorFoundSince = r.Base_ARR__c == null && fresh.Base_ARR__c != null;
+            if ((creditBlock || totalAdded) && (topUp || !priorFoundSince)) {
                 Boolean splitSet = RenewalUpsellSplit.setBySplit(r.Derived_Fields__c);
                 for (String f : TOP_UP_FIELDS) {
                     String key = f.removeEnd('__c');
-                    if (evidenceKeys.contains(key) || (f == 'Incremental_ARR__c' && splitSet)) continue;
+                    if (!creditBlock && f != 'Total_Contract_Value__c') continue;
+                    if (f == 'Incremental_ARR__c' && (!topUp || splitSet)) continue;
+                    if (evidenceKeys.contains(key)) continue;
                     Decimal saved = (Decimal) r.get(f);
                     Decimal now = (Decimal) fresh.get(f);
                     // A rate is a fraction of a dollar: compared exactly, not to the dollar.

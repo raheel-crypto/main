@@ -644,7 +644,8 @@ private class OrderFormLinesTest {
 
     // "TCV = ARR for mid-term credit upsells" (Deal Desk, 18 Dec 2026): a commitment bought
     // for the months left of the term is not grossed up to a year. ATLAS SP: $80,000 for
-    // 4,000,000 credits over nine months is $80,000 a year, not $106,666.67.
+    // 4,000,000 credits over nine months is $80,000 a year, not $106,666.67. The same holds
+    // for a credit purchase beside seats; the seats themselves are prorated.
     @isTest
     static void aMidTermCreditUpsellsCommitmentCountsAsItStands() {
         List<Object> paper = new List<Object>{
@@ -653,19 +654,38 @@ private class OrderFormLinesTest {
         List<OrderFormLines.Line> lines = OrderFormLines.parse(paper, 9);
         System.assertEquals(106666.67, lines[0].annualAmount, 'Read on its own, a fee for the term is spread over it');
         System.assert(OrderFormLines.isCreditTopUp(lines, 'Upsell', 9));
-        System.assert(OrderFormLines.countTopUpAsStated(lines, 'Upsell', 9));
+        System.assert(OrderFormLines.hasCreditBlock(lines, 'Upsell', 9));
+        OrderFormLines.countCreditBlocksAsStated(lines, 'Upsell', 9);
         System.assertEquals(80000, lines[0].annualAmount);
         System.assert(lines[0].note.contains('counted as it stands'), lines[0].note);
 
-        // Not on a full year, on another type of deal, or where the paper also prices seats.
+        // Not on a full year or on another type of deal.
         System.assert(!OrderFormLines.isCreditTopUp(lines, 'Upsell', 12));
         System.assert(!OrderFormLines.isCreditTopUp(lines, 'Upsell', null));
         System.assert(!OrderFormLines.isCreditTopUp(lines, 'New Business', 9));
+        System.assert(!OrderFormLines.hasCreditBlock(lines, 'New Business', 9));
+        List<OrderFormLines.Line> newDeal = OrderFormLines.parse(paper, 9);
+        OrderFormLines.countCreditBlocksAsStated(newDeal, 'New Business', 9);
+        System.assertEquals(106666.67, newDeal[0].annualAmount);
+
+        // Seats with a credit purchase aside from them (Cinven: nine users at $25,500 a year,
+        // $21,250 for the ten months left, and a $20,000 Additional Credit Commitment). The
+        // seats are prorated - their fee for the term is a yearly fee again - and the credit
+        // purchase still counts as it stands.
         List<OrderFormLines.Line> withSeats = OrderFormLines.parse(new List<Object>{
-            line('Rogo Seats', 'Platform Fee', 9, null, 25500, 'Annual'),
+            line('Rogo Seats', 'Platform Fee', 9, null, 21250, 'Term'),
             line('Paid Credits', 'Additional Credit Commitment', 1000000, null, 20000, 'Term') }, 10);
-        System.assert(!OrderFormLines.countTopUpAsStated(withSeats, 'Upsell', 10));
-        System.assertEquals(24000, withSeats[1].annualAmount, 'Left as it was: 20,000 x 12/10');
+        System.assertEquals(24000, withSeats[1].annualAmount, 'Read on its own: 20,000 x 12/10');
+        System.assert(!OrderFormLines.isCreditTopUp(withSeats, 'Upsell', 10), 'It prices seats too');
+        System.assert(OrderFormLines.hasCreditBlock(withSeats, 'Upsell', 10));
+        OrderFormLines.countCreditBlocksAsStated(withSeats, 'Upsell', 10);
+        System.assertEquals(25500, withSeats[0].annualAmount, 'Seats: 21,250 x 12/10');
+        System.assertEquals(20000, withSeats[1].annualAmount, 'The credit purchase as it stands');
+        // A commitment written per year (it comes with the seats and is prorated with them) is
+        // not a block for the term.
+        System.assert(!OrderFormLines.hasCreditBlock(OrderFormLines.parse(new List<Object>{
+            line('Rogo Seats', 'Platform Fee', 2, null, 11000, 'Annual'),
+            line('Paid Credits', 'Credit Commitment', 350000, null, 7000, 'Annual') }, 10), 'Upsell', 10));
 
         // Stored lines pick the rule up when they are re-aligned.
         List<OrderFormLines.Line> stored = OrderFormLines.parse(paper, 9);
