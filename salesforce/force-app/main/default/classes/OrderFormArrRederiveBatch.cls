@@ -18,7 +18,8 @@
  * Compared: ARR, Incremental ARR, Resulting ARR, Base ARR; the Type (when the
  * opportunity's has changed since); a hosting fee the stated fees include; the
  * seats of a paper that restates its contract against a prior paper's, or is an
- * order form of its own; and the lines check. Candidates: current, readable
+ * order form of its own; a mid-term credit upsell's increase, commitment, total and
+ * credit rate; and the lines check. Candidates: current, readable
  * extractions with a term over 12 months, a credit commitment, or an Upsell on an
  * order form of its own.
  *
@@ -35,6 +36,10 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
         'Annual_Recurring_Revenue__c', 'Incremental_ARR__c', 'Resulting_ARR__c', 'Base_ARR__c'
     };
     private static final List<String> SEAT_FIELDS = new List<String>{ 'Seats_Added__c', 'Resulting_Seats__c' };
+    // What a mid-term credit upsell's commitment sets (OrderFormLines.isCreditTopUp).
+    private static final List<String> TOP_UP_FIELDS = new List<String>{
+        'Incremental_ARR__c', 'Credit_Commit_Fee__c', 'Total_Contract_Value__c', 'Credit_Rate__c'
+    };
     private static final Set<String> READABLE = new Set<String>{ 'Success', 'Incomplete' };
     private static final Set<String> AMEND_TYPES = new Set<String>{ 'Upsell', 'Downsell', 'Contract Restructure' };
     private static final String COMPUTED = 'Computed by extractor';
@@ -73,6 +78,7 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
             SELECT Id, Name, Opportunity__c, Opportunity__r.Name, Opportunity__r.Type, Raw_Response__c,
                    Type__c, Model_Type__c, Annual_Recurring_Revenue__c, Incremental_ARR__c, Resulting_ARR__c,
                    Base_ARR__c, Platform_Connection_Fee__c, Seats_Added__c, Resulting_Seats__c,
+                   Credit_Commit_Fee__c, Total_Contract_Value__c, Credit_Rate__c,
                    Lines_Mismatch__c, Line_Items__c, Derived_Fields__c, Extract_Evidence__c
             FROM Order_Form_Extraction__c WHERE Id IN :scope
         ]) {
@@ -161,6 +167,25 @@ public with sharing class OrderFormArrRederiveBatch implements Database.Batchabl
                 evidenceKeys.add('Platform_Connection_Fee');
                 evidenceKeys.add('Credit_Commit_Fee');   // the split check ran with the hosting fee
                 report(r, 'Platform_Connection_Fee', '', String.valueOf(fresh.Platform_Connection_Fee__c));
+            }
+            // A mid-term credit upsell: its commitment as it stands is the increase, the fee and
+            // the total ("TCV = ARR"). None of them depends on a prior position, so they are
+            // written whatever was decided above - never to blank, and not over the split's increase.
+            if (OrderFormLines.isCreditTopUp(OrderFormLines.fromJson(fresh.Line_Items__c), fresh.Type__c,
+                    fresh.Contract_Length_Months__c)) {
+                Boolean splitSet = RenewalUpsellSplit.setBySplit(r.Derived_Fields__c);
+                for (String f : TOP_UP_FIELDS) {
+                    String key = f.removeEnd('__c');
+                    if (evidenceKeys.contains(key) || (f == 'Incremental_ARR__c' && splitSet)) continue;
+                    Decimal saved = (Decimal) r.get(f);
+                    Decimal now = (Decimal) fresh.get(f);
+                    // A rate is a fraction of a dollar: compared exactly, not to the dollar.
+                    if (now == null || (f == 'Credit_Rate__c' ? saved == now : same(saved, now))) continue;
+                    differs = true;
+                    upd.put(f, now);
+                    evidenceKeys.add(key);
+                    report(r, key, saved == null ? '' : String.valueOf(saved), String.valueOf(now));
+                }
             }
             if (!differs) continue;
             changed++;

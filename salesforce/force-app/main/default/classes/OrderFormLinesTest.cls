@@ -641,4 +641,38 @@ private class OrderFormLinesTest {
         OrderFormLines.alignWith(stored, new Order_Form_Extraction__c(Type__c = 'New Business'), 24);
         System.assertEquals(435150.29, stored[0].annualAmount);
     }
+
+    // "TCV = ARR for mid-term credit upsells" (Deal Desk, 18 Dec 2026): a commitment bought
+    // for the months left of the term is not grossed up to a year. ATLAS SP: $80,000 for
+    // 4,000,000 credits over nine months is $80,000 a year, not $106,666.67.
+    @isTest
+    static void aMidTermCreditUpsellsCommitmentCountsAsItStands() {
+        List<Object> paper = new List<Object>{
+            line('Paid Credits', 'Credit Commitment', 4000000, null, 80000, 'Term'),
+            line('Free Credits', 'Complimentary Credits', 100000, null, null, 'Term') };
+        List<OrderFormLines.Line> lines = OrderFormLines.parse(paper, 9);
+        System.assertEquals(106666.67, lines[0].annualAmount, 'Read on its own, a fee for the term is spread over it');
+        System.assert(OrderFormLines.isCreditTopUp(lines, 'Upsell', 9));
+        System.assert(OrderFormLines.countTopUpAsStated(lines, 'Upsell', 9));
+        System.assertEquals(80000, lines[0].annualAmount);
+        System.assert(lines[0].note.contains('counted as it stands'), lines[0].note);
+
+        // Not on a full year, on another type of deal, or where the paper also prices seats.
+        System.assert(!OrderFormLines.isCreditTopUp(lines, 'Upsell', 12));
+        System.assert(!OrderFormLines.isCreditTopUp(lines, 'Upsell', null));
+        System.assert(!OrderFormLines.isCreditTopUp(lines, 'New Business', 9));
+        List<OrderFormLines.Line> withSeats = OrderFormLines.parse(new List<Object>{
+            line('Rogo Seats', 'Platform Fee', 9, null, 25500, 'Annual'),
+            line('Paid Credits', 'Additional Credit Commitment', 1000000, null, 20000, 'Term') }, 10);
+        System.assert(!OrderFormLines.countTopUpAsStated(withSeats, 'Upsell', 10));
+        System.assertEquals(24000, withSeats[1].annualAmount, 'Left as it was: 20,000 x 12/10');
+
+        // Stored lines pick the rule up when they are re-aligned.
+        List<OrderFormLines.Line> stored = OrderFormLines.parse(paper, 9);
+        OrderFormLines.alignWith(stored, new Order_Form_Extraction__c(Type__c = 'Upsell'), 9);
+        System.assertEquals(80000, stored[0].annualAmount);
+        System.assertEquals(80000, OrderFormLines.recurringAnnual(stored));
+        OrderFormLines.alignWith(stored, new Order_Form_Extraction__c(Type__c = 'New Business'), 9);
+        System.assertEquals(106666.67, stored[0].annualAmount, 'A new deal\'s short first term is still annualised');
+    }
 }

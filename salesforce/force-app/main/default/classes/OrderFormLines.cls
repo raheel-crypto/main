@@ -100,6 +100,10 @@ public with sharing class OrderFormLines {
     }
 
     private static void annualise(Line l, Decimal termMonths) {
+        annualise(l, termMonths, false);
+    }
+
+    private static void annualise(Line l, Decimal termMonths, Boolean topUp) {
         l.recurring = RECURRING_PRODUCTS.contains(l.product) && l.basis != 'One-time';
         if (UNPRICED.contains(l.product) || !l.recurring) return;
         Decimal value = l.amount;
@@ -114,13 +118,18 @@ public with sharing class OrderFormLines {
         Decimal own = l.basis == 'Term' ? ownMonths(l) : null;
         Decimal months = own != null ? own : termMonths;
         Decimal annual;
-        if (l.basis == 'Annual') annual = value;
+        // A mid-term credit upsell's commitment counts as it stands (isCreditTopUp).
+        Boolean asItStands = topUp == true && l.product == 'Paid Credits' && l.basis == 'Term';
+        if (l.basis == 'Annual' || asItStands) annual = value;
         else if (l.basis == 'Monthly') annual = value * 12;
         else if (l.basis == 'Quarterly') annual = value * 4;
         else if (l.basis == 'Term' && months != null && months > 0) annual = (value * 12).divide(months, 2);
         if (annual == null) return;
         l.annualAmount = annual.setScale(2, RoundingMode.HALF_UP);
-        if (how != null || l.basis != 'Annual') {
+        if (asItStands) {
+            l.note = (how != null ? how : String.valueOf(value)) + ' for the term, counted as it stands: a mid-term '
+                + 'credit upsell\'s commitment is its ARR';
+        } else if (how != null || l.basis != 'Annual') {
             l.note = (how != null ? how : String.valueOf(value)) + ' ' + l.basis.toLowerCase()
                 + (l.basis == 'Monthly' ? ' x 12' : l.basis == 'Quarterly' ? ' x 4'
                     : l.basis == 'Term' ? ' x 12/' + months + (own != null ? ' (the months the line itself covers)' : '')
@@ -142,6 +151,33 @@ public with sharing class OrderFormLines {
         if (f < 1) return null;
         Decimal whole = f.setScale(0, RoundingMode.HALF_UP);
         return (f - whole).abs() <= 0.1 ? whole : f.setScale(2, RoundingMode.HALF_UP);
+    }
+
+    /**
+     * A mid-term credit upsell: an Upsell on a term under a year whose only priced
+     * lines are paid credits. The commitment is bought as a block for the months
+     * left, so the figure on the paper is both its ARR and its total - not grossed
+     * up to a year and not prorated down ("TCV = ARR for mid-term credit upsells",
+     * Deal Desk, 18 Dec 2026). ATLAS SP: "$80,000" for 4,000,000 credits over the
+     * nine months left was annualised to $106,666.67; the deal is booked at $80,000.
+     */
+    public static Boolean isCreditTopUp(List<Line> lines, String dealType, Decimal termMonths) {
+        if (dealType != 'Upsell' || lines == null || termMonths == null || termMonths <= 0 || termMonths >= 12) return false;
+        Boolean pricesCredits = false;
+        for (Line l : lines) {
+            Boolean priced = (l.amount != null && l.amount != 0) || (l.unitPrice != null && l.unitPrice != 0);
+            if (!priced) continue;
+            if (l.product != 'Paid Credits') return false;
+            pricesCredits = true;
+        }
+        return pricesCredits;
+    }
+
+    /** On a mid-term credit upsell, counts each commitment as it stands. Returns whether it is one. */
+    public static Boolean countTopUpAsStated(List<Line> lines, String dealType, Decimal termMonths) {
+        if (!isCreditTopUp(lines, dealType, termMonths)) return false;
+        for (Line l : lines) annualise(l, termMonths, true);
+        return true;
     }
 
     /** The annual amount of the recurring lines of these products (null when there are none). */
@@ -355,7 +391,8 @@ public with sharing class OrderFormLines {
                 }
             }
         }
-        for (Line l : lines) annualise(l, termMonths);
+        Boolean topUp = isCreditTopUp(lines, row.Type__c, termMonths);
+        for (Line l : lines) annualise(l, termMonths, topUp);
         return notes;
     }
 

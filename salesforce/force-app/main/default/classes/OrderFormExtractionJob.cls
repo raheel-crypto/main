@@ -1315,6 +1315,8 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
     // The start of the note on an Upsell opportunity's own order form with no prior
     // position. RenewalUpsellSplit reads it: that increment is a default, not stated.
     public static final String OWN_ORDER_FORM = 'An order form of its own on an Upsell opportunity';
+    // How the notes name a mid-term credit upsell (OrderFormLines.isCreditTopUp).
+    public static final String CREDIT_TOP_UP = 'A mid-term credit upsell';
     // The start of the note where a restating paper's seat count is the contract's
     // total against a prior paper's. OrderFormArrRederiveBatch rewrites seats only
     // where it applies.
@@ -1375,6 +1377,9 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         if (hasOrderForm != false && !extracted.containsKey('Line_Items') && String.isNotBlank(savedLines)) {
             lines = OrderFormLines.fromJson(savedLines);
         }
+        // A mid-term credit upsell's commitment counts as it stands (OrderFormLines.isCreditTopUp),
+        // before the economics read the lines.
+        OrderFormLines.countTopUpAsStated(lines, row.Type__c, row.Contract_Length_Months__c);
         // With no order form the economics step must not see the model's fee /
         // credit keys either - only the (cleared) row.
         computeEconomics(row, hasOrderForm == false ? new Map<String, Object>() : extracted, parentOpp, d, lines);
@@ -2144,6 +2149,13 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         Boolean creditsAreIncrement = false;
         Decimal months = row.Contract_Length_Months__c;
         String basis = row.Value_Basis__c;
+        // A mid-term credit upsell (OrderFormLines.isCreditTopUp): an Upsell on a term under a
+        // year that prices nothing but credits. The commitment on the paper is its ARR and its
+        // total as it stands ("TCV = ARR for mid-term credit upsells" - Deal Desk, 18 Dec 2026),
+        // so fees given "for the term" are not grossed up to a year. JB Capital: $14,000 for
+        // 700,000 credits over the nine months left is $14,000 of ARR, not $18,666.67.
+        Boolean topUp = OrderFormLines.isCreditTopUp(lines, row.Type__c, months) || creditTopUpByFields(row, lines, months);
+        if (topUp && basis == 'Term') basis = 'Annual';
 
         // Recurring fees as written: the whole contract after this paper and/or
         // (amendments) just the change it prices. Both in the paper's Value_Basis.
@@ -2263,6 +2275,13 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                 feesAlone = incAnnual;
                 feesWithCommit = withCommitCounted(incAnnual, commitAnnual, withoutCommit, lineTotal,
                     linesPriceCredits, false);
+                // A mid-term credit upsell prices nothing but the credits it adds: with no
+                // increase stated, the commitment is the increase (Qube: $4,000 for 200,000
+                // credits, Incremental ARR left blank).
+                if (feesWithCommit == null && incAnnual == null && totalAnnual == null && topUp
+                        && !OrderFormLines.restatesTotal(lines)) {
+                    feesWithCommit = commitAnnual;
+                }
                 if (feesWithCommit != null) {
                     incAnnual = feesWithCommit;
                     commitInIncrement = true;
@@ -2274,7 +2293,9 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
                         : 'Recurring fees ' + feesAlone + ' a year + credit commitment ' + commitAnnual
                             + ' a year, which the stated fees left out')
                     + ' = ' + feesWithCommit + ' per year (credit commitments are always ARR)'
-                    + (lineTotal == null ? '.' : '; the order form\'s lines add up to ' + lineTotal + '.');
+                    + (lineTotal == null ? '.' : '; the order form\'s lines add up to ' + lineTotal + '.')
+                    + (topUp ? ' ' + CREDIT_TOP_UP + ': the commitment counts as it stands, not prorated or grossed up '
+                        + 'for the ' + months + ' months left.' : '');
                 d.commitAddedToArr = true;
             }
         }
@@ -2546,6 +2567,17 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
         if (row.Credit_Commit_Fee__c == null && creditLine != null && creditLine > 0) {
             row.Credit_Commit_Fee__c = creditLine;
             d.mark('Credit_Commit_Fee', 'Not read on its own; the order form\'s paid credits line is ' + creditLine + ' a year.');
+        }
+        // "TCV = ARR for mid-term credit upsells" (Deal Desk, 18 Dec 2026). Grandview: "$4,000.00
+        // per year ... payable annually in advance" for 200,000 credits, co-termed over the 9.5
+        // months left. The commitment is paid in full, so with no total written on the paper it
+        // is the total - where the paper's credit lines come to the commitment.
+        if (topUp && row.Total_Contract_Value__c == null && row.Credit_Commit_Fee__c != null
+                && row.Credit_Commit_Fee__c > 0 && creditLine != null && near(creditLine, row.Credit_Commit_Fee__c, 0.01)) {
+            row.Total_Contract_Value__c = row.Credit_Commit_Fee__c;
+            d.mark('Total_Contract_Value', CREDIT_TOP_UP + ': no total is written on the paper; the credit commitment '
+                + row.Credit_Commit_Fee__c + ' is paid in full, not prorated for the ' + months + ' months left, so it is '
+                + 'the total (TCV = ARR).');
         }
         if (row.Credit_Commit_Fee__c == null && statedTotal != null && row.License_Fees__c != null
                 && (basis == null || basis == 'Annual')
@@ -2873,6 +2905,15 @@ public with sharing class OrderFormExtractionJob implements Queueable, Database.
             return new TerminalRead('start', stated + ramp.stepUp, stated);
         }
         return null;
+    }
+
+    // A mid-term credit upsell told from the row's own fields, where no lines were read: an
+    // Upsell on a term under a year with a credit commitment and no seat or hosting fee.
+    private static Boolean creditTopUpByFields(Order_Form_Extraction__c row, List<OrderFormLines.Line> lines, Decimal months) {
+        return lines.isEmpty() && row.Type__c == 'Upsell' && months != null && months > 0 && months < 12
+            && row.Credit_Commit_Fee__c != null && row.Credit_Commit_Fee__c > 0
+            && row.License_Fees__c == null && row.Platform_Connection_Fee__c == null
+            && (row.Seats_Added__c == null || row.Seats_Added__c == 0);
     }
 
     // Does the total contract value, over a term of a year or less, come to this figure a

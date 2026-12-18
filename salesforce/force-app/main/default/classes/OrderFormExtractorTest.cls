@@ -4491,6 +4491,76 @@ private class OrderFormExtractorTest {
         System.assertEquals('Normalized', own.End_Date_Source__c);
     }
 
+    // "TCV = ARR for mid-term credit upsells" (Deal Desk, 18 Dec 2026): the commitment on the
+    // paper is the increase and the total as it stands - not grossed up, not prorated.
+    @isTest
+    static void supplement_midTermCreditUpsellCountsItsCommitmentAsItStands() {
+        Opportunity up = coTermedSupplement(2250000, Date.newInstance(2026, 9, 30));
+        // JB Capital: $14,000 for 700,000 credits over the nine months left, given for the term.
+        Order_Form_Extraction__c forTerm = OrderFormExtractionJob.buildFromResponseBody(up.Id, new List<Id>(),
+            makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'Upsell', 'Value_Basis' => 'Term',
+                'Contract_Start_Date' => '2026-09-30', 'Contract_End_Date' => '2027-06-30',
+                'Total_Contract_Value' => 14000, 'Credits_Added' => 700000, 'Credits_Period' => 'contract',
+                'Line_Items' => new List<Object>{
+                    line('Paid Credits', 'Credit Allocation', 700000, null, 14000, 'Term') } }));
+        System.assertEquals(14000, forTerm.Credit_Commit_Fee__c, 'Not 14,000 x 12/9 = 18,666.67');
+        System.assertEquals(14000, forTerm.Incremental_ARR__c, 'Nothing else is priced: the commitment is the increase');
+        System.assertEquals(14000, forTerm.Total_Contract_Value__c);
+        System.assertEquals(0.02, forTerm.Credit_Rate__c, '14,000 / 700,000');
+        System.assertEquals(14000, forTerm.Lines_Recurring_Annual__c);
+        System.assertEquals(false, forTerm.Lines_Mismatch__c);
+        System.assert(forTerm.Extract_Evidence__c.contains(OrderFormExtractionJob.CREDIT_TOP_UP), forTerm.Extract_Evidence__c);
+
+        // Grandview: "$4,000.00 per year ... payable annually in advance", co-termed, no total written.
+        Order_Form_Extraction__c perYear = OrderFormExtractionJob.buildFromResponseBody(up.Id, new List<Id>(),
+            makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'Upsell', 'Value_Basis' => 'Annual',
+                'Contract_Start_Date' => '2026-09-30', 'Contract_End_Date' => '2027-06-30',
+                'Incremental_Recurring_Fees' => 4000, 'Credit_Commit_Fee' => 4000,
+                'Credits_Added' => 200000, 'Credits_Period' => 'year',
+                'Line_Items' => new List<Object>{
+                    line('Paid Credits', 'Credit Allocation / Credit Commitment Fee', 200000, null, 4000, 'Annual') } }));
+        System.assertEquals(4000, perYear.Incremental_ARR__c);
+        System.assertEquals(4000, perYear.Total_Contract_Value__c, 'Paid in full: not 4,000 x 9/12');
+        System.assertEquals(0.02, perYear.Credit_Rate__c);
+        System.assert(perYear.Extract_Evidence__c.contains('TCV = ARR'), perYear.Extract_Evidence__c);
+    }
+
+    // A row saved with its commitment grossed up to a year is put right from its stored reply.
+    @isTest
+    static void arrRederive_midTermCreditUpsellIsCountedAsItStands() {
+        Account a = new Account(Name = 'Credit Top Up Co');
+        insert a;
+        Opportunity up = pairOpp(a.Id, 'Upsell', 5, 14000);
+        Order_Form_Extraction__c saved = new Order_Form_Extraction__c(Opportunity__c = up.Id, Is_Current__c = true,
+            Extraction_Status__c = 'Success', Extracted_At__c = System.now(), Type__c = 'Upsell',
+            Contract_Length_Months__c = 9, Total_Contract_Value__c = 14000, Credit_Commit_Fee__c = 18666.67,
+            Credit_Rate__c = 0.026667, Credits_Added__c = 700000, Credits_Purchased__c = 700000, Extract_Evidence__c = '{}',
+            Raw_Response__c = makeAnthropicResponse(new Map<String, Object>{
+                'Type' => 'Upsell', 'Value_Basis' => 'Term',
+                'Contract_Start_Date' => '2026-09-30', 'Contract_End_Date' => '2027-06-29',
+                'Total_Contract_Value' => 14000, 'Credits_Added' => 700000, 'Credits_Period' => 'contract',
+                'Line_Items' => new List<Object>{
+                    line('Paid Credits', 'Credit Allocation', 700000, null, 14000, 'Term') } }));
+        insert saved;
+
+        Test.startTest();
+        Database.executeBatch(new OrderFormArrRederiveBatch(true), 10);
+        Test.stopTest();
+
+        Order_Form_Extraction__c after = [SELECT Incremental_ARR__c, Credit_Commit_Fee__c, Credit_Rate__c,
+                                                 Total_Contract_Value__c
+                                          FROM Order_Form_Extraction__c WHERE Id = :saved.Id];
+        System.assertEquals(14000, after.Incremental_ARR__c);
+        System.assertEquals(14000, after.Credit_Commit_Fee__c);
+        System.assertEquals(0.02, after.Credit_Rate__c);
+        System.assertEquals(14000, after.Total_Contract_Value__c);
+        String report = [SELECT VersionData FROM ContentVersion WHERE Title LIKE 'ARR re-derivation report%' LIMIT 1]
+            .VersionData.toString();
+        System.assert(report.contains('Credit_Commit_Fee,18666.67,14000'), report);
+    }
+
     @isTest
     static void supplement_seatCountGivenOnceIsTheChange() {
         // Goldman: 500 users added to a 500-user contract, the count reported as both
